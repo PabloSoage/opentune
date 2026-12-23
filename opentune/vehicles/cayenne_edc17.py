@@ -7,6 +7,7 @@ import numpy as np
 
 from .. import fit, logs
 from ..ecu import A2L, Image
+from ..injector import Injector
 from ..engine import Ambient, Engine, Geometry, Params
 from ..search import Space, make_limits
 
@@ -38,6 +39,9 @@ def timing(addr):
     return {"addr": addr, "x": 0.5, "y": 0.01, "z": 45 / 2048}     # degrees
 
 
+OPENING = "InjVlv_tiETPoI10_MAP"    # injector opening, us, by hPa and mm3
+
+
 def limit(addr):
     # the torque limits' speed axis is stored in half revolutions, as every speed here
     return {"addr": addr, "x": 1, "y": 0.5, "z": 0.1}
@@ -57,6 +61,7 @@ class Cayenne:
         self.files = files
         self.a2l = A2L(files["a2l"])
         self.image = Image(files["stock"], self.a2l)
+        self.injector = Injector(self.image.read(OPENING), 1000, DENSITY)
         self.use(self.image)
 
     # -- the calibration's full-load curve ------------------------------------------
@@ -65,6 +70,7 @@ class Cayenne:
         r = image.read
         self.trq2q = r("PhyMod_trq2qBas_MAP")
         self._soi = r(timing(TIMING_READ))
+        self._opening = r(OPENING)
         self.timing_rows = self._soi.x
         self._rail = r("Rail_pSetPointBas0_MAP")
         # at full load the ECU reads the second of these maps (seen in the emulator)
@@ -91,10 +97,11 @@ class Cayenne:
         return self._turbo_speed(rpm) + self._heat
 
     def curve(self, eng: Engine, inner=None):
-        """Full load as this calibration asks for it."""
+        """Full load as this calibration delivers it."""
         inner = self._tables[READ](950, self.rpm) if inner is None else inner
         q = self.trq2q(self.rpm, inner)
-        return eng.run(self.rpm, q, self.boost(self.rpm, q), self.rail(self.rpm, q), self.soi(self.rpm, q))
+        rail = self.rail(self.rpm, q)
+        return eng.run(self.rpm, self.injector.delivered(self._opening, q, rail), self.boost(self.rpm, q), rail, self.soi(self.rpm, q))
 
     @staticmethod
     def drag(rpm):
@@ -104,9 +111,7 @@ class Cayenne:
     # -- the engine -----------------------------------------------------------------
     def fit(self):
         """Returns the fitted engine and a report of how well it fits."""
-        et = self.image.read("InjVlv_tiETPoI10_MAP")        # us, hPa x mm3
-        et.x = et.x / 1000
-        eng = Engine(self.geometry, Params(), lambda n, q, bar: et(bar, q / DENSITY) * 6e-6 * n,
+        eng = Engine(self.geometry, Params(), lambda n, q, bar: self.injector.opening(bar, q / DENSITY) * 6e-6 * n,
                      self.drag, self.ambient)
         channels = dict(rpm=["PID 0C", "0x133B"], trq=["0x1047"], boost=["0x1057", "PID 70.1"], air=["0x1026"],
                         egt=["PID 78"], rail=["PID 6D.1"], dpf=["PID 7A"], maf=["PID 10"])
@@ -134,8 +139,9 @@ class Cayenne:
                 continue
             s = {k: v[ok] for k, v in s.items()}
             q = np.maximum(there["trq2q"](s["rpm"], s["trq"]), 1.5)
+            asked, q = q, self.injector.delivered(driven.read(OPENING), q, s["rail"])
             runs.append(dict(t=s["t"], rpm=np.maximum(s["rpm"], 700), q=q, boost=s["boost"] / 10, rail=s["rail"],
-                             soi=there["soi"](s["rpm"], q), egt=s["egt"], fresh=s["air"]))
+                             soi=there["soi"](s["rpm"], asked), egt=s["egt"], fresh=s["air"]))
         eng, lag, model, seen = fit.exhaust(eng, runs)
         hot = seen > 600
         eng, trim = eng.anchored(self.curve(eng), self._tables[READ](950, self.rpm), self.drag(self.rpm))
@@ -145,7 +151,7 @@ class Cayenne:
                      "egt_p90_all": float(np.percentile(abs(model - seen), 90)), "lag": [float(x) for x in lag]}
 
     # -- what the parts may take ------------------------------------------------------
-    def limits(self, stock):
+    def limits(self, stock, eng=None):
         high = self.image.read(CEILING)
         # The factory lets this turbo work at a higher pressure ratio at altitude than at sea
         # level: that ratio, here, is the turbo's own ceiling. It needs air to spin up first.

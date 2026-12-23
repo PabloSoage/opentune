@@ -33,7 +33,8 @@ def cayenne(files: dict, work: Path, image: Path, points=(1500, 2000, 2500, 3000
             c = want[name]
             at = lambda k: float(np.interp(rpm, c["rpm"], c[k]))
             out = work / "emu" / f"{name}-{rpm}"
-            env = os.environ | {"AIRE": f"{at('air') * 1.06:.0f}", "TURBO": f"{min(at('boost') * 10, 2900):.0f}"}
+            # the simple plant: air, boost and temperatures are imposed here, not worked out by the bench
+            env = os.environ | {"FISICA": "0", "AIRE": f"{at('air') * 1.06:.0f}", "TURBO": f"{min(at('boost') * 10, 2900):.0f}"}
             # the launcher takes a pair of images; the same one twice keeps air and boost its own
             subprocess.run([files["sh"], script.as_posix(), flash, flash, str(rpm), out.as_posix()], env=env,
                            capture_output=True, timeout=600)

@@ -9,7 +9,7 @@ HP = 1.35962
 COLUMNS = [("rpm", "rpm", 0), ("q", "fuel mg", 1), ("lam", "lambda", 2), ("boost", "boost kPa", 0), ("rail", "rail bar", 0),
            ("soi", "SOI deg", 1), ("torque", "N·m", 0), ("hp", "hp", 0), ("bsfc", "g/kWh", 0), ("pmax", "pmax bar", 0),
            ("egt", "T3 C", 0), ("pre_turbine", "p3 kPa", 0)]
-COLOURS = {"Stock": "#257de0", "Optimum": "#f47230", "Reference": "#00b894"}
+COLOURS = {"Stock": "#257de0", "Optimum": "#f47230", "Reference": "#00b894", "Factory": "#8b5cd6"}
 INK, SOFT, GRID = "#191919", "#666666", "#e4e4e4"
 
 
@@ -55,8 +55,8 @@ def charts(path, title: str, curves: dict, limits, effort, kw, kw_stock, chosen:
         most = [min(max(float(limits.used(curves["Optimum"])[w].max()), 0), 1) for w in names]
         ax.barh(names[::-1], most[::-1], height=0.5, color=COLOURS["Optimum"])
         ax.set_xlim(0, 1)
-        ax.set_title("Room used, from stock to the hard limit", loc="left", fontsize=10, color=INK)
-        ax.set_xlabel("0: loads stock already reaches; 1: hard limit")
+        ax.set_title("Room used, from factory loads to the hard limit", loc="left", fontsize=10, color=INK)
+        ax.set_xlabel("0: loads the factory already allows; 1: hard limit")
         return _finish(fig, axes, plt, path, title)
     ax.plot(effort, np.array(kw) * HP, color=COLOURS["Optimum"], lw=2)
     ax.plot(effort[chosen], kw[chosen] * HP, "o", ms=8, color=COLOURS["Optimum"], mec="white", mew=2)
@@ -64,7 +64,7 @@ def charts(path, title: str, curves: dict, limits, effort, kw, kw_stock, chosen:
     ax.annotate("Optimum", (effort[chosen], kw[chosen] * HP), xytext=(8, -14), textcoords="offset points", color=INK)
     ax.annotate("Stock", (0.98, kw_stock * HP), xytext=(0, 5), textcoords="offset points", ha="right", color=INK)
     ax.set_title("Peak power, hp, against effort", loc="left", fontsize=10, color=INK)
-    ax.set_xlabel("effort (0: loads stock already reaches; 1: hard limits)")
+    ax.set_xlabel("effort (0: loads the factory already allows; 1: hard limits)")
     _finish(fig, axes, plt, path, title)
 
 

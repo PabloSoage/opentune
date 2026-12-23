@@ -135,7 +135,7 @@ class Vehicles(unittest.TestCase):
                 eng, quality = v.fit()
                 self.assertLess(quality["torque_rms_pct"], 4)
                 stock = v.curve(eng)
-                lim = v.limits(stock)
+                lim = v.limits(stock, eng)
                 c = search.candidates(eng, v, v.rpm, stock, lim, v.space)
                 tuned = search.curve(eng, v, c, lim, v.rpm, stock, 0.3)
                 self.assertLess(max(x.max() for x in lim.excess(tuned, 1).values()), 0.005)
@@ -156,7 +156,7 @@ class Vehicles(unittest.TestCase):
         v = vehicles.get("astra")
         eng, _ = v.fit()
         stock = v.curve(eng)
-        lim = v.limits(stock)
+        lim = v.limits(stock, eng)
         c = search.candidates(eng, v, v.rpm, stock, lim, v.space)
         p, effort, tried = search.squeeze(eng, v, c, v.limits, lim, v.rpm, stock, v.spread, runs=30)
         self.assertGreater(effort, 0)
@@ -164,13 +164,24 @@ class Vehicles(unittest.TestCase):
         self.assertLessEqual(next(x for e, _, x in tried if e == effort), 0.05)
         self.assertLess(max(x.max() for x in lim.tight(effort).excess(p, 1).values()), 0.01)
 
+    def test_a_stretched_opening_map_delivers_more(self):
+        """The factory map gives back what is asked, beyond its end too; one 5 % longer gives more."""
+        from opentune.ecu import Table
+        from opentune.injector import Injector
+        y = np.array([0, 20, 60, 100.0])
+        t = Table("t", np.array([500, 2000.0]), y, np.outer(150 + 8 * y, [2, 1.0]))
+        i = Injector(t, 1, 0.835)
+        q = np.array([20.0, 50, 80])
+        np.testing.assert_allclose(i.delivered(t, q, 1500), q)
+        more = i.delivered(Table("u", t.x, y, t.z * 1.05), q, 1500)
+        self.assertTrue(np.all(more > q * 1.049))
+        self.assertAlmostEqual(more[-1] / 0.835, ((150 + 8 * 80 / 0.835) * 1.05 - 150) / 8, delta=0.2)
+
     def test_predicts_the_factory_125_hp_version(self):
         """Same engine and turbo, only more fuel. The model was fitted to the 110 hp one alone."""
         v = vehicles.get("astra")
         eng, _ = v.fit()
-        fuel = np.interp(v.rpm, [1600, 1800, 2000, 2300, 2800, 3200, 3600, 4000, 4400],
-                         [63.1, 64.4, 64.0, 63.2, 64.4, 61.7, 58.8, 55.8, 47.6])
-        p = v.curve(eng, fuel)
+        p = v.sibling(eng)
         self.assertAlmostEqual(p.kw.max() * 1.35962, 125, delta=4)
         self.assertAlmostEqual(p.torque.max(), 280, delta=8)
 
@@ -181,7 +192,7 @@ class Vehicles(unittest.TestCase):
                 v = vehicles.get(name)
                 eng, _ = v.fit()
                 stock = v.curve(eng)
-                lim = v.limits(stock)
+                lim = v.limits(stock, eng)
                 c = search.candidates(eng, v, v.rpm, stock, lim, v.space)
                 if name == "astra":
                     top = search.best_peak(c, lim, v.rpm, 150, 3000)

@@ -8,7 +8,8 @@ import numpy as np
 
 from .. import fit
 from ..ecu import A2L, Image
-from ..engine import Ambient, Engine, Geometry, Params
+from ..injector import Injector
+from ..engine import Ambient, Engine, Geometry, Params, Point
 from ..search import Space, make_limits
 
 DENSITY = 0.835                 # mg/mm3
@@ -29,11 +30,13 @@ class Astra:
         self.files = files
         self.a2l = A2L(files["a2l"])
         self.image = Image(files["stock"], self.a2l)
+        self.injector = Injector(self.image.read("Inj_Time_MAP"), 0.1, DENSITY)        # ms, by MPa and mm3
         self.use(self.image)
 
     def use(self, image: Image):
         r = image.read
         self.q2trq = r("Trq_IqToTrq_MAP")
+        self._opening = r("Inj_Time_MAP")
         self._soi = r("Fn_RpmIq_09B450_MAP")                # taken for main timing: see the docs
         self.timing_rows = self._soi.x
         self._rail = r("Rail_Target3_MAP")                # the one read when warm (seen in the emulator)
@@ -70,7 +73,15 @@ class Astra:
 
     def curve(self, eng: Engine, mm3=None):
         q = (self.cap(self.rpm) if mm3 is None else mm3) * DENSITY
-        return eng.run(self.rpm, q, self.boost(self.rpm, q), self.rail(self.rpm, q), self.soi(self.rpm, q))
+        rail = self.rail(self.rpm, q)
+        return eng.run(self.rpm, self.injector.delivered(self._opening, q, rail), self.boost(self.rpm, q), rail, self.soi(self.rpm, q))
+
+    def sibling(self, eng: Engine) -> Point:
+        """The factory's 125 hp, 280 N·m version (A17DTR): same block, pistons, injectors, turbo and
+        gearbox. It has these same maps but for the torque asked and the first gear limit, which
+        it leaves open; the second one, equal in both, is what holds it."""
+        q = self._caps[1](self.rpm, 4.0)
+        return self.curve(eng, np.minimum(q, self._by_rail(self.rpm, self.rail(self.rpm, q * DENSITY) / 10)))
 
     @staticmethod
     def drag(rpm):
@@ -90,8 +101,7 @@ class Astra:
                               for k, i in CHANNELS.items()}
 
     def fit(self):
-        time = self.image.read("Inj_Time_MAP")              # ms, MPa x mm3
-        eng = Engine(self.geometry, Params(back=0.006), lambda n, q, bar: time(bar / 10, q / DENSITY) * 6e-3 * n,
+        eng = Engine(self.geometry, Params(back=0.006), lambda n, q, bar: self.injector.opening(bar, q / DENSITY) * 6e-3 * n,
                      self.drag, self.ambient)
         rec = list(self._recordings())
         every = lambda k: np.concatenate([r[k] for r in rec])
@@ -121,19 +131,23 @@ class Astra:
                      "egt_bias_hot": float(np.median((model - seen)[hot])), "egt_points_hot": int(hot.sum()),
                      "egt_p90_all": float(np.percentile(abs(model - seen), 90)), "lag": [float(v) for v in lag]}
 
-    def limits(self, stock):
+    def limits(self, stock, eng):
+        """What the factory asks of these parts is what the 125 hp version asks, not the 110."""
+        f = self.sibling(eng)
+        most = lambda what: max(getattr(stock, what).max(), getattr(f, what).max())
         # the highest pressure ratio the factory lets this turbo work at (it does so at 95.5 kPa)
         boost = np.interp(self.rpm, self._ratio.x, self._ratio.z.max(axis=0)) * self.inlet(self.rpm, stock.q * 1.35)
         boost = np.where(self.rpm < 2000, 0, boost)         # below, the turbo has no more to give
-        air = stock.air * stock.rpm / 1000
+        air = np.maximum(stock.air, f.air) * stock.rpm / 1000
         torque = np.interp(self.rpm, [1400, 1600, 2000, 2300], [stock.torque[0], stock.torque[1], self.clutch, self.clutch])
         return make_limits(self.rpm, stock, {
             "torque": torque, "boost": boost, "rail": self._rail_top(self.rpm, 70.0) * 10,
-            "pmax": stock.pmax.max() * 1.10,
-            "post_turbine": 640.0,                          # above, the ECU itself starts cutting fuel
-            "egt": 830.0,                                   # assumed: what Porsche allows its turbo of the same kind
-            "pre_turbine": stock.pre_turbine.max() * 1.30, "flow": air.max() * 1.25,       # assumed
-            "lam": np.minimum(stock.lam, 1.15)}, free={"lam": np.minimum(stock.lam, 1.25)})
+            "pmax": most("pmax") * 1.10,
+            # above 640 the ECU itself starts cutting fuel; an engine where the 125 hp version would be past it is not real
+            "post_turbine": max(640.0, f.post_turbine.max()),
+            "egt": max(830.0, f.egt.max()),                                   # assumed: what Porsche allows its turbo of the same kind
+            "pre_turbine": most("pre_turbine") * 1.30, "flow": air.max() * 1.25,       # assumed
+            "lam": np.minimum(stock.lam, 1.15)}, free={"lam": np.minimum(np.minimum(stock.lam, f.lam), 1.25)}, proven=f)
 
     def write(self, image: Image, stock, tuned) -> list[tuple[str, int]]:
         done = []

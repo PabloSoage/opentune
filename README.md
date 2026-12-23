@@ -73,6 +73,10 @@ A new one needs a class with the methods of `vehicles/astra_a17dtj.py`: setpoint
   the fuel's heat goes. Full load only; "exhaust" is the remainder, so it also takes what the anchoring corrects.
 - **Timing** goes up to 6° ahead of stock. Its gain, its cost in cylinder pressure and the extra NOx and noise (not
   modelled) have not been measured on any engine.
-- **Independent check.** The Astra profile, fitted to the 110 hp engine alone, gives 124 hp and 277 N·m with the factory
-  fuel of the 125 hp, 280 N·m version of the same hardware.
+- **Factory loads.** On the Astra the parts are the same in the 110 and the 125 hp versions, so "what the factory already
+  allows" is the worst of both. The profile, fitted to the 110 alone, gives the 125 its 124 hp and 277 N·m (280 in the book).
+- **Other tunes** may stretch the injector opening map, so more fuel comes out than the ECU counts. `injector.py` works out
+  the real quantity against the factory map; judging a tune by what its ECU publishes flatters its efficiency.
+- **Close to lambda 1** the model gives extra fuel almost no torque. The separate engine model of tc179x-emu gives it nearly
+  all, and does not agree that the Cayenne goal equals the tune it matches. Only a dyno settles it.
 - Part load is not touched.

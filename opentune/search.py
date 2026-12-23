@@ -55,14 +55,17 @@ class Limits:
         return out
 
 
-def make_limits(rpm, stock: Point, hard: dict, free: dict | None = None) -> Limits:
+def make_limits(rpm, stock: Point, hard: dict, free: dict | None = None, proven: Point | None = None) -> Limits:
     """`hard`: a number or an array per part, as absolute values. Parts judged over the whole
-    curve take the stock maximum as base; boost is judged speed by speed. `free` replaces a base."""
+    curve take the stock maximum as base; boost is judged speed by speed. `free` replaces a base.
+    `proven`: another factory curve for the same parts; what it reaches counts as stock does."""
     base, top = {}, {}
     for w, sign in WATCHED.items():
         if w not in hard:
             continue
         m = measure(stock, w)
+        if proven is not None:
+            m = (np.maximum if sign > 0 else np.minimum)(m, measure(proven, w))
         base[w] = m.copy() if w == "boost" else np.full(len(rpm), m.max() if sign > 0 else m.min())
         if free and w in free:
             base[w] = np.broadcast_to(np.asarray(free[w], float), base[w].shape).copy()
@@ -199,6 +202,13 @@ def reach(eng: Engine, maps, cands, limits: Limits, rpm, stock: Point, want) -> 
         if np.maximum(want - got2, 0).sum() >= np.maximum(want - got, 0).sum() - 0.1:
             break
         raw, adv, q, got = trial, settle(trial), q2, got2
+    # with the timing settled, what is still short gets the least boost and rail that make it up
+    for i in np.where(got < want - 0.5)[0]:
+        for b in np.linspace(boost[i], limits.hard["boost"][i], 9):
+            for r in np.unique(np.append(np.linspace(1.0, 1.10, 5), ratio[i])):
+                x, t = fuel(i, b, r, adv[i])
+                if got[i] < want[i] - 0.5 and t > got[i] + 0.1:
+                    q[i], got[i], boost[i], ratio[i] = x, t, b, r
     return eng.run(rpm, q, boost, np.minimum(maps.rail(rpm, q) * ratio, limits.hard["rail"]), maps.soi(rpm, q) + adv)
 
 
@@ -250,7 +260,7 @@ def robustness(eng: Engine, limits_of, stock: Point, tuned: Point, spread: dict,
     Gains are compared inside each engine, so an error common to both curves cancels out.
     Past a limit means more than 3 % past it: a goal sits on its torque limit by design."""
     rng = np.random.default_rng(seed)
-    gain, power, over = [], [], {w: [] for w in limits_of(stock).hard}
+    gain, power, over = [], [], {w: [] for w in limits_of(stock, eng).hard}
     for _ in range(runs):
         p = {k: getattr(eng.p, k) * rng.normal(1, s) for k, s in spread.items()}
         e = eng.with_params(**p)
@@ -258,7 +268,7 @@ def robustness(eng: Engine, limits_of, stock: Point, tuned: Point, spread: dict,
         b = e.run(tuned.rpm, tuned.q, tuned.boost, tuned.rail, tuned.soi)
         gain.append(b.kw.max() / a.kw.max() - 1)
         power.append(b.kw.max())
-        for w, v in limits_of(a).excess(b, 1.0).items():
+        for w, v in limits_of(a, e).excess(b, 1.0).items():
             over[w].append(v.max())
     return {"gain": np.percentile(gain, [5, 50, 95]), "kw": np.percentile(power, [5, 50, 95]),
             "past_hard_limit": {w: float(np.mean(np.array(v) > 0.03)) for w, v in over.items()}}

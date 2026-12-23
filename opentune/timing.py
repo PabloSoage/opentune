@@ -97,7 +97,7 @@ def main() -> None:
         print(f"\n{k}\n{table(out[k])}")
     (work / "timing.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     speeds = [v.rpm[int(np.argmin(abs(v.rpm - n)))] for n in (2000, 2500, 3250, 4000)]
-    chart(work / "timing.png", v.name, eng, curves, float(v.limits(stock).hard["pmax"].max()), speeds)
+    chart(work / "timing.png", v.name, eng, curves, float(v.limits(stock, eng).hard["pmax"].max()), speeds)
 
 
 if __name__ == "__main__":

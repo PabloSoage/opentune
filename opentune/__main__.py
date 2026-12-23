@@ -32,7 +32,7 @@ def main() -> None:
     eng, quality = v.fit()
     print("fit:", quality)
     stock = v.curve(eng)
-    limits = v.limits(stock)
+    limits = v.limits(stock, eng)
     cands = search.candidates(eng, v, v.rpm, stock, limits, v.space)
     effort = np.linspace(0, 1, 21)
     curves = [search.curve(eng, v, cands, limits, v.rpm, stock, e) for e in effort]
@@ -59,6 +59,8 @@ def main() -> None:
     used = {w: round(float(x.max()), 2) for w, x in limits.used(best).items()}
     print("room used between stock (0) and the hard limits (1):", used)
     shown = {"Stock": stock, "Optimum": best}
+    if hasattr(v, "sibling"):
+        shown["Factory 125 hp"] = v.sibling(eng)
     if o.judge:
         v.use(Image(o.judge, v.a2l))
         shown["Reference tune"] = v.curve(eng)
