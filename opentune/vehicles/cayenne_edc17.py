@@ -162,7 +162,7 @@ class Cayenne:
         boost = np.where(self.rpm < 2000, 0, boost)         # below, the turbo has no more to give
         air = stock.air * stock.rpm / 1000
         return make_limits(self.rpm, stock, {
-            "torque": np.interp(self.rpm, [1500, 1750, 2000], [stock.torque[0], 620, 620]),       # what DCF asks
+            "torque": np.interp(self.rpm, [1500, 1750, 2000], [stock.torque[0], 620, 620]),       # a commercial stage 1 for this engine
             # the factory cuts torque from 810 to 830 C; the model has stock itself above that, so: no hotter than stock
             "boost": boost, "rail": 2000.0, "pmax": stock.pmax.max() * 1.10, "egt": 830.0,
             "pre_turbine": stock.pre_turbine.max() * 1.12, "flow": air.max() * 1.12,

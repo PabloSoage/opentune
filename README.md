@@ -8,7 +8,14 @@ in an emulator, whether it would really deliver it.
 > pressure and power come from a model fitted to one car's recordings. Emissions equipment and the factory's protections
 > (overspeed, temperature, altitude) are left alone on purpose.
 
-Private for now. No firmware, A2L file or recording is part of this repository: `local.toml` says where they are.
+![Astra: stock, the factory's 125 hp version and a 150 hp / 330 N·m goal](docs/images/astra-goal.png)
+
+*`python -m opentune astra --target 150 330`: the stock 110 hp engine (blue), the factory's 125 hp version of the same engine
+(purple) and the least strained way to the goal (orange). Dashed: the hard limits.*
+
+No firmware, A2L file or recording is part of this repository. You need your own: `local.toml` says where they are.
+
+More: [results and how far to trust them](docs/results.md) · [what was learned about the two ECUs](docs/ecu-notes.md)
 
 ## How it works
 
@@ -34,7 +41,7 @@ Private for now. No firmware, A2L file or recording is part of this repository: 
    control and the displays are told the truth.
 7. **Verify** (`verify.py`). Full load at held speed in [tc179x-emu](https://github.com/PabloSoage/tc179x-emu) or
    [sh705x-emu](https://github.com/PabloSoage/sh705x-emu): which fuel, boost and rail the firmware asks for, and which
-   limiter wins. The emulators do not model temperatures, real power or wear.
+   limiter wins. This checks the setpoints. It says nothing about real power, temperatures or wear.
 
 ## Use
 
@@ -54,6 +61,33 @@ python -m unittest discover tests
 ```
 
 `--judge` measures somebody else's tune of the same program with the same ruler. `--effort 0..1` skips the optimum.
+
+The tests that need firmware images are skipped without `local.toml`. `opentune.verify cayenne` also needs a launcher script for
+tc179x-emu (`bench` in `local.toml`) that is not published; `opentune.verify astra` only needs `injection-scenarios`, from sh705x-emu.
+
+## Screenshots
+
+**An optimum** (`python -m opentune cayenne`). The last panel shows what each step of effort buys: here, most of the gain comes
+without asking any part for more than stock already does.
+
+![Cayenne: stock against the optimum](docs/images/cayenne-optimum.png)
+
+**Injection timing** (`python -m opentune.timing astra/squeeze`). What advancing the injection gives in efficiency and costs in
+cylinder pressure. The dots are where each curve sits.
+
+![Astra: efficiency and cylinder pressure against start of injection](docs/images/astra-timing.png)
+
+**The firmware's answer** (`python -m opentune.verify astra/goal`, some columns). Fuel in mm³, boost in kPa, rail in MPa, timing in
+degrees; `_model` is what opentune expects.
+
+```
+  image    rpm   fuel  boost   rail    soi  fuel_model  boost_model  rail_model  soi_model
+Optimum   2000   79.0  250.0  131.0    5.2        79.1        256.0       131.0        5.2
+Optimum   2500   76.2  258.1  148.0   10.5        76.4        262.0       145.7       10.5
+Optimum   3000   70.4  248.8  163.0   13.1        70.6        248.8       163.0       13.1
+Optimum   3500   68.1  245.9  171.5   14.4        68.2        252.1       171.5       14.7
+Optimum   4000   65.4  239.2  180.0   17.6        65.4        245.2       177.7       17.7
+```
 
 ## Vehicles
 
@@ -81,4 +115,11 @@ A new one needs a class with the methods of `vehicles/astra_a17dtj.py`: setpoint
   the real quantity against the factory map; judging a tune by what its ECU publishes flatters its efficiency.
 - **Close to lambda 1** the model gives extra fuel almost no torque. The separate engine model of tc179x-emu gives it nearly
   all, and does not agree that the Cayenne goal equals the tune it matches. Only a dyno settles it.
+- **Rail of the stock Astra.** With the stock image the firmware asks for some 12 % more rail pressure than the profile reads (161 against 144 MPa at
+  3000 rpm). Not explained yet. The candidates agree, because there the limit map rules.
 - Part load is not touched.
+
+## Before you use it
+
+Writing a modified calibration to an engine can destroy it, and may make the car illegal to drive or void its insurance and
+warranty. The rules depend on the country. The software comes with no warranty of any kind.
