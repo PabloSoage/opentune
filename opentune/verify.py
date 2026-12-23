@@ -1,4 +1,4 @@
-"""python -m opentune.verify VEHICLE [IMAGE]: does the firmware itself deliver the curve?
+"""python -m opentune.verify VEHICLE[/goal] [IMAGE]: does the firmware itself deliver the curve?
 
 Runs stock and the candidate in the ECU emulators (tc179x-emu, sh705x-emu), at full load and
 held speed, feeding the sensors the air and boost of the model. The firmware then says what
@@ -48,7 +48,7 @@ def cayenne(files: dict, work: Path, image: Path, points=(1500, 2000, 2500, 3000
                 return int(m[1] + m[2], 16) * scale if m else float("nan")
 
             rows.append({"image": name, "rpm": rpm, "fuel": ram("InjCtl_qSetUnBal"), "fuel_model": at("q"),
-                         "boost": did("11 49", 0.1), "boost_model": at("boost"), "torque_limit": ram("EngPrt_trqLim"),
+                         "boost": did("11 49", 0.1), "boost_model": at("boost"), "soi": ram("InjCrv_phiMI1Des"), "soi_model": at("soi"), "torque_limit": ram("EngPrt_trqLim"),
                          "smoke_limit": did("13 01", 0.1), "gearbox_limit": ram("PT_trqTraPrt"), "inner": ram("CoETS_trqInrLtd"),
                          "heat_factor": ram("EngPrt_facTempPreTrbn_mp"), "air": did("10 26", 0.1), "air_model": at("air")})
         return rows
@@ -57,7 +57,8 @@ def cayenne(files: dict, work: Path, image: Path, points=(1500, 2000, 2500, 3000
         return [r for rows in pool.map(run, points) for r in rows]
 
 
-WATCH = {"FFFF0D60": "fuel", "FFFF0E70": "fuel_limit", "FFFEFE84": "boost", "FFFEF924": "rail"}
+WATCH = {"FFFF0D60": "fuel", "FFFF0E70": "fuel_limit", "FFFEFE84": "boost", "FFFEF924": "rail", "FFFF1D8C": "soi",
+         "FFFEFE90": "boost_map", "FFFEFE94": "boost_cap"}
 
 
 def _first(text: str) -> dict:
@@ -74,17 +75,23 @@ def astra(files: dict, work: Path, image: Path, points=(1600, 2000, 2500, 3000, 
     folder = work / "emu"
     folder.mkdir(parents=True, exist_ok=True)
 
+    pedal = folder / "pedal.csv"
+    pedal.write_text("t,pedal\n0,100\n18,100\n")
+    for rpm in points:                                  # before the runs, which share them
+        kmh = rpm * 0.0335                              # fourth
+        (folder / f"follow-{rpm}.csv").write_text(f"t,rpm,kmh\n0.30,{rpm},{kmh:.1f}\n18,{rpm},{kmh:.1f}\n")
+
     def run(job):
         rpm, name, flash = job
-        kmh = rpm * 0.0335                              # fourth
-        follow, pedal = folder / f"follow-{rpm}.csv", folder / "pedal.csv"
-        follow.write_text(f"t,rpm,kmh\n0.30,{rpm},{kmh:.1f}\n18,{rpm},{kmh:.1f}\n")
-        pedal.write_text("t,pedal\n0,100\n18,100\n")
+        follow = folder / f"follow-{rpm}.csv"
         cmd = [files["emulator"], "accel", "--flash", flash, "--eeprom", files["eeprom"], "--gear", "4", "--rpm", str(rpm),
                "--pedal-csv", str(pedal), "--follow", str(follow), "--every", "50"]
         for a in WATCH:
             cmd += ["--watch", a]
-        text = subprocess.run(cmd, capture_output=True, text=True, timeout=600).stdout
+        got = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        text = got.stdout
+        if not text:
+            raise RuntimeError(f"emulator, {name} at {rpm} rpm: {got.stderr[-300:]}")
         (folder / f"{name}-{rpm}.txt").write_text(text, encoding="utf-8")
         return rpm, name, text
 
@@ -93,14 +100,16 @@ def astra(files: dict, work: Path, image: Path, points=(1600, 2000, 2500, 3000, 
         done = list(pool.map(run, jobs))
     return [{"image": n, "rpm": r} | _first(t) | {"fuel_model": float(np.interp(r, want[n]["rpm"], want[n]["q"])) / 0.835,
              "boost_model": float(np.interp(r, want[n]["rpm"], want[n]["boost"])),
-             "rail_model": float(np.interp(r, want[n]["rpm"], want[n]["rail"])) / 10} for r, n, t in done]
+             "rail_model": float(np.interp(r, want[n]["rpm"], want[n]["rail"])) / 10,
+             "soi_model": float(np.interp(r, want[n]["rpm"], want[n]["soi"]))} for r, n, t in done]
 
 
 def main() -> None:
     name = sys.argv[1]
     work = vehicles.ROOT / "work" / name
     image = Path(sys.argv[2]) if len(sys.argv) > 2 else work / "candidate.bin"
-    rows = {"cayenne": cayenne, "astra": astra}[name](vehicles.files(name), work, image)
+    vehicle = name.split("/")[0]
+    rows = {"cayenne": cayenne, "astra": astra}[vehicle](vehicles.files(vehicle), work, image)
     keys = [k for k in rows[0] if k != "text"]
     print("  ".join(f"{k:>13}" for k in keys))
     for r in rows:

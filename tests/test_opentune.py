@@ -88,6 +88,14 @@ class Search(unittest.TestCase):
         y = np.array([1, 5, 2, 6, 6, 3.0])
         self.assertTrue((search.smooth(y) <= y + 1e-12).all())
 
+    def test_wanted_curve_has_both_figures(self):
+        n = np.arange(1400, 4401, 100.0)
+        s = engine().run(n, 40, 220, 1300, 5)
+        t = search.wanted(n, s, 150, 330, (1600, 2000), 2500, 4000)
+        self.assertAlmostEqual(t.max(), 330, places=3)
+        self.assertAlmostEqual((t * n / 9549.3 * 1.35962).max(), 150, places=1)
+        self.assertEqual(t[0], s.torque[0])
+
     def test_optimum_weighs_effort(self):
         e = np.linspace(0, 1, 101)
         kw = 100 + 10 * e
@@ -125,6 +133,44 @@ class Vehicles(unittest.TestCase):
                     np.testing.assert_allclose(got.q[1:-1], tuned.q[1:-1], rtol=0.02)
                 else:
                     np.testing.assert_allclose(got.boost, tuned.boost, rtol=0.01)
+
+
+    def test_predicts_the_factory_125_hp_version(self):
+        """Same engine and turbo, only more fuel. The model was fitted to the 110 hp one alone."""
+        v = vehicles.get("astra")
+        eng, _ = v.fit()
+        fuel = np.interp(v.rpm, [1600, 1800, 2000, 2300, 2800, 3200, 3600, 4000, 4400],
+                         [63.1, 64.4, 64.0, 63.2, 64.4, 61.7, 58.8, 55.8, 47.6])
+        p = v.curve(eng, fuel)
+        self.assertAlmostEqual(p.kw.max() * 1.35962, 125, delta=4)
+        self.assertAlmostEqual(p.torque.max(), 280, delta=8)
+
+    def test_goals_are_reached_inside_the_limits(self):
+        from opentune.ecu import Image
+        for name in ("astra", "cayenne"):
+            with self.subTest(name):
+                v = vehicles.get(name)
+                eng, _ = v.fit()
+                stock = v.curve(eng)
+                lim = v.limits(stock)
+                c = search.candidates(eng, v, v.rpm, stock, lim, v.space)
+                if name == "astra":
+                    top = search.best_peak(c, lim, v.rpm, 150, 3000)
+                    goal = search.wanted(v.rpm, stock, 150, 330, v.launch, v.plateau, top)
+                else:
+                    v.use(Image(v.files["driven"], v.a2l))
+                    goal = np.maximum(v.curve(eng).torque, stock.torque)
+                    v.use(v.image)
+                p = search.reach(eng, v, c, lim, v.rpm, stock, goal)
+                self.assertLess(max(x.max() for x in lim.excess(p, 1).values()), 0.01)
+                high = v.rpm >= 2000
+                self.assertLess((goal - p.torque)[high].max(), 0.01 * goal.max())
+                image = Image(v.image.path, v.a2l)
+                v.write(image, stock, p)
+                v.use(image)
+                for a, b in ((v.boost(v.rpm, p.q), p.boost), (v.rail(v.rpm, p.q), p.rail)):
+                    np.testing.assert_allclose(a[high], b[high], rtol=0.02)
+                np.testing.assert_allclose(v.soi(v.rpm, p.q)[high], p.soi[high], atol=1.2)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ import numpy as np
 from .engine import Engine, Point
 
 # what is watched, and whether the limit is a ceiling (+1) or a floor (-1)
-WATCHED = {"torque": 1, "boost": 1, "rail": 1, "pmax": 1, "egt": 1, "pre_turbine": 1, "flow": 1, "lam": -1}
+WATCHED = {"torque": 1, "boost": 1, "rail": 1, "pmax": 1, "egt": 1, "post_turbine": 1, "pre_turbine": 1, "flow": 1, "lam": -1}
 
 
 def measure(p: Point, what: str) -> np.ndarray:
@@ -36,7 +36,18 @@ class Limits:
 
     def excess(self, p: Point, effort: float) -> dict:
         """How far each part is past its limit, as a share of it; negative is room left."""
-        return {w: s * (measure(p, w) / self.at(w, p.rpm, effort) - 1) for w, s in WATCHED.items()}
+        return {w: s * (measure(p, w) / self.at(w, p.rpm, effort) - 1) for w, s in WATCHED.items() if w in self.hard}
+
+    def used(self, p: Point) -> dict:
+        """How much of the room between stock and the hard limit each part uses: 0 at the stock
+        maximum, 1 at the limit. Where there is no room, being past the limit counts as 2."""
+        out = {}
+        for w, s in WATCHED.items():
+            if w in self.hard:
+                b, h = self.at(w, p.rpm, 0), self.at(w, p.rpm, 1)
+                room, over = s * (h - b), s * (measure(p, w) - b)
+                out[w] = np.where(room > 1e-6 * abs(h), over / np.maximum(room, 1e-9), np.where(over > 1e-3 * abs(h), 2.0, 0.0))
+        return out
 
 
 def make_limits(rpm, stock: Point, hard: dict, free: dict | None = None) -> Limits:
@@ -44,6 +55,8 @@ def make_limits(rpm, stock: Point, hard: dict, free: dict | None = None) -> Limi
     curve take the stock maximum as base; boost is judged speed by speed. `free` replaces a base."""
     base, top = {}, {}
     for w, sign in WATCHED.items():
+        if w not in hard:
+            continue
         m = measure(stock, w)
         base[w] = m.copy() if w == "boost" else np.full(len(rpm), m.max() if sign > 0 else m.min())
         if free and w in free:
@@ -110,6 +123,89 @@ def curve(eng: Engine, maps, cands, limits: Limits, rpm, stock: Point, effort: f
     return eng.run(rpm, q, boost, rail, maps.soi(rpm, q) + smooth(d))
 
 
+def wanted(rpm, stock: Point, hp: float, nm: float, launch, plateau: float, peak: float) -> np.ndarray:
+    """A full-load torque curve with these two figures and nothing more: up from stock over the
+    `launch` speeds, flat to `plateau`, straight down to the power peak, fading after it."""
+    rpm = np.asarray(rpm, float)
+    top = hp / 1.35962 * 9549.3 / peak
+    want = np.interp(rpm, [plateau, peak], [nm, top])
+    want = np.where(rpm > peak, top * (1 - 1.6 * (rpm / peak - 1)), want)
+    share = np.clip((rpm - launch[0]) / (launch[1] - launch[0]), 0, 1)
+    return np.maximum(stock.torque, stock.torque + share * (np.minimum(want, nm) - stock.torque))
+
+
+def strain(p: Point, limits: Limits):
+    """The part that is worst off, plus a little of all the others."""
+    used = np.array(list(limits.used(p).values()))
+    return used.max(axis=0).clip(0), used.max(axis=0).clip(0) + 0.5 * used.clip(0).mean(axis=0)
+
+
+def reach(eng: Engine, maps, cands, limits: Limits, rpm, stock: Point, want) -> Point:
+    """The least strained way of giving `want` torque at each speed. Where no combination gets
+    there inside the hard limits, nearly the most that does: the last 1.5 % is not worth its strain."""
+    rpm, want = np.asarray(rpm, float), np.array(want, float)
+    boost, ratio, adv = (np.empty(len(rpm)) for _ in range(3))
+    for i, (n, c) in enumerate(zip(rpm, cands)):
+        worst, cost = strain(c, limits)
+        # within a step of fuel of the target; the exact quantity comes afterwards
+        most = np.where(worst <= 1.0, c.torque, -np.inf).max()
+        if most < want[i] * 0.985:
+            want[i] = max(most * 0.985, stock.torque[i])
+        ok = (worst <= 1.0) & (c.torque >= min(want[i] * 0.997, most))
+        k = int(np.argmin(np.where(ok, cost, np.inf))) if ok.any() else int(np.argmin(worst))
+        boost[i], ratio[i], adv[i] = c.boost[k], c.rail[k] / maps.rail(n, c.q[k]), c.soi[k] - maps.soi(n, c.q[k])
+    # without corners and never below what was picked, unless that takes a part past its limit
+    ease = lambda y: np.maximum(y, np.convolve(np.pad(y, 1, mode="edge"), [0.25, 0.5, 0.25], "valid"))
+    picked = boost, ratio, adv
+    eased = np.clip(ease(boost - stock.boost) + stock.boost, stock.boost, limits.hard["boost"]), ease(ratio), ease(adv)
+
+    def fuel(i, b, r, d):
+        """The least fuel that gives the torque with those settings, and the torque it gives."""
+        x = np.linspace(0.97, 1.75, 400) * stock.q[i]
+        n = rpm[i]
+        p = eng.run(n, x, b, np.minimum(maps.rail(n, x) * r, limits.hard["rail"][i]), maps.soi(n, x) + d)
+        inside = strain(p, limits)[0] <= 1.02
+        there = inside & (p.torque >= want[i])
+        k = int(np.argmax(there)) if there.any() else int(np.argmax(np.where(inside, p.torque, -np.inf)))
+        return x[k], p.torque[k] if inside.any() else -np.inf
+
+    q, got = np.empty(len(rpm)), np.empty(len(rpm))
+    boost, ratio, adv = (y.copy() for y in eased)
+    for i in range(len(rpm)):
+        q[i], got[i] = fuel(i, boost[i], ratio[i], adv[i])
+        if got[i] < want[i] - 0.5:
+            other, more = fuel(i, *(y[i] for y in picked))
+            if more > got[i]:
+                q[i], got[i], boost[i], ratio[i], adv[i] = other, more, *(y[i] for y in picked)
+
+    # The timing map only has rows at some speeds, so a value between two of them has to come
+    # from both: what is returned is what can be written.
+    rows = maps.timing_rows
+    settle = lambda d: np.interp(rpm, rows, np.interp(rows, rpm, d, left=0, right=0))      # stock outside the curve
+    raw, adv = adv, settle(adv)
+    solve = lambda d: tuple(np.array(x) for x in zip(*(fuel(i, boost[i], ratio[i], d[i]) for i in range(len(rpm)))))
+    q, got = solve(adv)
+    for _ in range(8):
+        short = np.where(got < want - 0.5)[0]
+        trial = raw.copy()
+        for i in short:
+            trial[max(i - 1, 0):i + 2] += 0.4
+        q2, got2 = solve(settle(trial))
+        if np.maximum(want - got2, 0).sum() >= np.maximum(want - got, 0).sum() - 0.1:
+            break
+        raw, adv, q, got = trial, settle(trial), q2, got2
+    return eng.run(rpm, q, boost, np.minimum(maps.rail(rpm, q) * ratio, limits.hard["rail"]), maps.soi(rpm, q) + adv)
+
+
+def best_peak(cands, limits: Limits, rpm, hp: float, above: float) -> float:
+    """The speed, from `above` on, where this power strains the parts least."""
+    cost = []
+    for n, c in zip(rpm, cands):
+        ok = (n >= above) & (c.kw * 1.35962 >= hp)
+        cost.append(np.where(ok, sum(strain(c, limits)), np.inf).min())
+    return float(rpm[int(np.argmin(cost))]) if np.isfinite(min(cost)) else float(rpm[int(np.argmax([c.kw.max() for c in cands]))])
+
+
 def optimum(effort, kw, kw_stock, weight=1.0) -> int:
     """Where one more step of effort costs more than it gives. The gain counts as a share of the
     gain at full effort; the cost is `weight` x effort squared, because wear grows faster than
@@ -120,9 +216,10 @@ def optimum(effort, kw, kw_stock, weight=1.0) -> int:
 
 def robustness(eng: Engine, limits_of, stock: Point, tuned: Point, spread: dict, runs=200, seed=1) -> dict:
     """The same two curves under engines that differ in what the fit does not pin down.
-    Gains are compared inside each engine, so an error common to both curves cancels out."""
+    Gains are compared inside each engine, so an error common to both curves cancels out.
+    Past a limit means more than 3 % past it: a goal sits on its torque limit by design."""
     rng = np.random.default_rng(seed)
-    gain, power, over = [], [], {w: [] for w in WATCHED}
+    gain, power, over = [], [], {w: [] for w in limits_of(stock).hard}
     for _ in range(runs):
         p = {k: getattr(eng.p, k) * rng.normal(1, s) for k, s in spread.items()}
         e = eng.with_params(**p)
@@ -133,4 +230,4 @@ def robustness(eng: Engine, limits_of, stock: Point, tuned: Point, spread: dict,
         for w, v in limits_of(a).excess(b, 1.0).items():
             over[w].append(v.max())
     return {"gain": np.percentile(gain, [5, 50, 95]), "kw": np.percentile(power, [5, 50, 95]),
-            "past_hard_limit": {w: float(np.mean(np.array(v) > 0.005)) for w, v in over.items()}}
+            "past_hard_limit": {w: float(np.mean(np.array(v) > 0.03)) for w, v in over.items()}}

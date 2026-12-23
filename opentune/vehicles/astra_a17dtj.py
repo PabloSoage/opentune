@@ -21,7 +21,8 @@ class Astra:
     geometry = Geometry(4, 0.079, 0.086, 0.135, 18.0)       # rod and compression: assumed
     ambient = Ambient(100, 20)
     spread = {"wall": 0.10, "tail": 0.20, "turbo_eff": 0.08, "back": 0.30, "cooler": 0.05, "burn": 0.10}
-    space = Space(np.linspace(1.0, 1.36, 19), 9, np.array([1.0, 1.04, 1.08]), np.array([0.0]))
+    space = Space(np.linspace(1.0, 1.60, 31), 9, np.array([1.0, 1.05, 1.10]), np.arange(0.0, 6.5, 1.0))
+    launch, plateau = (1600, 2000), 2500
     clutch = 330.0              # N·m, the owner's ceiling; 280 in first, second and reverse
 
     def __init__(self, files: dict):
@@ -34,11 +35,14 @@ class Astra:
         r = image.read
         self.q2trq = r("Trq_IqToTrq_MAP")
         self._soi = r("Fn_RpmIq_09B450_MAP")                # taken for main timing: see the docs
+        self.timing_rows = self._soi.x
         self._rail = r("Rail_Target3_MAP")                # the one read when warm (seen in the emulator)
         self._rail_top = r("Rail_Limit_MAP")
         self._boost = [r("Bst_Target_MAP"), r("Bst_Press_MAP")]
         self._ratio = r("Bst_PressRatioLim_MAP")
+        self._filter = r("Boost_LdRPGEB_09A730_CUR")
         self._caps = [r("Lim_IqGear_u16_MAP"), r("Lim_IqGear_f32_MAP")]
+        self._by_rail = r("Lim_IqRail_MAP")
         self._demand = r("Trq_DrvDem_G4_MAP")
         self._trq2iq = r("Trq_TrqToIq_MAP")
         return self
@@ -50,13 +54,19 @@ class Astra:
         mm3 = q / DENSITY
         return np.minimum(self._rail(rpm, mm3), self._rail_top(rpm, mm3)) * 10      # bar
 
+    def inlet(self, rpm, q):
+        """Pressure at the compressor, kPa: the ECU takes the air filter's loss off, by fuel x speed."""
+        return self.ambient.kpa - self._filter(q / DENSITY * rpm)
+
     def boost(self, rpm, q):
-        return np.minimum(self._boost[0](rpm, q / DENSITY), self._ratio(rpm, self.ambient.kpa) * self.ambient.kpa)
+        return np.minimum(self._boost[0](rpm, q / DENSITY), self._ratio(rpm, self.ambient.kpa) * self.inlet(rpm, q))
 
     def cap(self, rpm):
-        """Full-load fuel in fourth, mm3: the lowest of demand and the two gear limits."""
+        """Full-load fuel in fourth, mm3: the lowest of demand and the two gear limits, and what
+        the ECU allows for the rail pressure there is."""
         demand = self._trq2iq(rpm, self._demand(rpm, 100.0))
-        return np.minimum.reduce([demand] + [c(rpm, 4.0) for c in self._caps])
+        q = np.minimum.reduce([demand] + [c(rpm, 4.0) for c in self._caps])
+        return np.minimum(q, self._by_rail(rpm, self.rail(rpm, q * DENSITY) / 10))
 
     def curve(self, eng: Engine, mm3=None):
         q = (self.cap(self.rpm) if mm3 is None else mm3) * DENSITY
@@ -112,15 +122,18 @@ class Astra:
                      "egt_p90_all": float(np.percentile(abs(model - seen), 90)), "lag": [float(v) for v in lag]}
 
     def limits(self, stock):
-        boost = self._ratio(self.rpm, self.ambient.kpa) * self.ambient.kpa
+        # the highest pressure ratio the factory lets this turbo work at (it does so at 95.5 kPa)
+        boost = np.interp(self.rpm, self._ratio.x, self._ratio.z.max(axis=0)) * self.inlet(self.rpm, stock.q * 1.35)
         boost = np.where(self.rpm < 2000, 0, boost)         # below, the turbo has no more to give
         air = stock.air * stock.rpm / 1000
-        torque = np.interp(self.rpm, [1400, 1600, 2000, 2300], [stock.torque[0], stock.torque[1], 300, self.clutch])
+        torque = np.interp(self.rpm, [1400, 1600, 2000, 2300], [stock.torque[0], stock.torque[1], self.clutch, self.clutch])
         return make_limits(self.rpm, stock, {
             "torque": torque, "boost": boost, "rail": self._rail_top(self.rpm, 70.0) * 10,
-            "pmax": stock.pmax.max() * 1.10, "egt": stock.egt.max() + 30,
-            "pre_turbine": stock.pre_turbine.max() * 1.12, "flow": air.max() * 1.12,
-            "lam": np.minimum(stock.lam, 1.20)}, free={"lam": np.minimum(stock.lam, 1.25)})
+            "pmax": stock.pmax.max() * 1.10,
+            "post_turbine": 640.0,                          # above, the ECU itself starts cutting fuel
+            "egt": 830.0,                                   # assumed: what Porsche allows its turbo of the same kind
+            "pre_turbine": stock.pre_turbine.max() * 1.30, "flow": air.max() * 1.25,       # assumed
+            "lam": np.minimum(stock.lam, 1.15)}, free={"lam": np.minimum(stock.lam, 1.25)})
 
     def write(self, image: Image, stock, tuned) -> list[tuple[str, int]]:
         done = []
@@ -131,7 +144,7 @@ class Astra:
             t = image.read(name)
             want = np.interp(t.x, self.rpm, new)
             high = t.y >= 3                                 # first, second, reverse and neutral stay stock
-            z = np.where(high[:, None] & inside(t.x), np.maximum(t.z, np.minimum(want, t.z + 12)), t.z)
+            z = np.where(high[:, None] & inside(t.x), np.maximum(t.z, np.minimum(want, t.z + 32)), t.z)
             done.append((name, image.write(name, z)))
         inner = self.q2trq(self.rpm, new) * 1.01
         for g in range(3, 7):
@@ -145,6 +158,22 @@ class Astra:
             gap = np.maximum(tuned.boost - t(self.rpm, new), 0) if name == "Bst_Target_MAP" else \
                 np.maximum(tuned.boost - self.boost(self.rpm, tuned.q), 0)
             done.append((name, image.write(name, lifted(t, self.rpm, old, new, gap))))
+        # pressure ratio: sea level gets what the factory gives at 95.5 kPa, and no more
+        name = "Bst_PressRatioLim_MAP"
+        t = image.read(name)
+        need = np.where(inside(t.x), np.interp(t.x, self.rpm, tuned.boost / self.inlet(self.rpm, tuned.q)) * 1.004, 0)
+        need = np.minimum(need, t.z.max(axis=0))
+        done.append((name, image.write(name, np.where((t.y >= 95)[:, None], np.maximum(t.z, need), t.z))))
+        early = np.maximum(tuned.soi - self.soi(self.rpm, tuned.q), 0)
+        if early.max() > 0.05:
+            name = "Fn_RpmIq_09B450_MAP"
+            done.append((name, image.write(name, lifted(image.read(name), self.rpm, old, new, early))))
+        # fuel allowed by rail pressure: only from 90 % of the pressure asked for, so a rail that
+        # does not keep up still cuts fuel as it does now
+        for name in ("Lim_IqRail_MAP", "Lim_IqPressSf7_MAP"):
+            t = image.read(name)
+            want, asked = (np.where(inside(t.x), np.interp(t.x, self.rpm, y), z) for y, z in ((new * 1.01, 0), (tuned.rail / 10, 1e9)))
+            done.append((name, image.write(name, np.where(t.y[:, None] >= asked * 0.9, np.maximum(t.z, want), t.z))))
         gap = np.maximum(tuned.rail - self.rail(self.rpm, tuned.q), 0) / 10
         for i in range(1, 5):
             name = f"Rail_Target{i}_MAP"

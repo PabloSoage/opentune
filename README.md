@@ -25,6 +25,8 @@ Private for now. No firmware, A2L file or recording is part of this repository: 
      stays at stock.
    - *Effort 1*: the hard limits of the vehicle profile, taken from the factory's own maps where they exist.
    - The optimum weighs power gained against effort squared. That square is a judgement; `--weight` changes it.
+   - *With a goal* (`--target 150 330`, or `--match another-tune.bin`): the least strained way to it, and how much of the
+     room between stock and each hard limit it takes. Timing is limited to what the rows of the map can hold.
 5. **Robustness.** The result is run again on 200 engines that differ in what the fit does not pin down.
 6. **Write** (`vehicles/*.py`). Through the ECU's own limiters and in its own torque scale, so the gearbox, the stability
    control and the displays are told the truth.
@@ -41,6 +43,9 @@ cp local.example.toml local.toml                          # and fill in the path
 python -m opentune.logs trip.csv trip.npz                 # optional: long opendash recordings load faster
 python -m opentune cayenne --judge another-tune.bin       # table, work/cayenne/{report.png,result.json,candidate.bin}
 python -m opentune.verify cayenne                         # the candidate in the emulator
+python -m opentune astra --target 150 330                 # a goal: hp and N·m; results in work/astra/goal
+python -m opentune cayenne --match another-tune.bin       # a goal: the torque of another tune, at every speed
+python -m opentune.verify astra/goal
 python -m unittest discover tests
 ```
 
@@ -59,5 +64,8 @@ A new one needs a class with the methods of `vehicles/astra_a17dtj.py`: setpoint
 
 - **Exhaust temperature at high speed.** The Cayenne has one hot pull recorded above 3000 rpm.
 - **Cylinder pressure.** Never measured; only its change from stock means something.
-- **Timing** is kept as the stock map gives it for the new quantity. The search accepts offsets, the writers do not.
+- **Timing** goes up to 6° ahead of stock. Its gain, its cost in cylinder pressure and the extra NOx and noise (not
+  modelled) have not been measured on any engine.
+- **Independent check.** The Astra profile, fitted to the 110 hp engine alone, gives 124 hp and 277 N·m with the factory
+  fuel of the 125 hp, 280 N·m version of the same hardware.
 - Part load is not touched.

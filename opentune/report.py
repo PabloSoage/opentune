@@ -50,6 +50,14 @@ def charts(path, title: str, curves: dict, limits, effort, kw, kw_stock, chosen:
         ax.set_title(name, loc="left", fontsize=10, color=INK)
         ax.set_xlabel("rpm")
     ax = axes.flat[8]
+    if chosen < 0:                                          # a goal: how much of its room each part uses
+        names = list(limits.hard)
+        most = [min(max(float(limits.used(curves["Optimum"])[w].max()), 0), 1) for w in names]
+        ax.barh(names[::-1], most[::-1], height=0.5, color=COLOURS["Optimum"])
+        ax.set_xlim(0, 1)
+        ax.set_title("Room used, from stock to the hard limit", loc="left", fontsize=10, color=INK)
+        ax.set_xlabel("0: loads stock already reaches; 1: hard limit")
+        return _finish(fig, axes, plt, path, title)
     ax.plot(effort, np.array(kw) * HP, color=COLOURS["Optimum"], lw=2)
     ax.plot(effort[chosen], kw[chosen] * HP, "o", ms=8, color=COLOURS["Optimum"], mec="white", mew=2)
     ax.axhline(kw_stock * HP, color=COLOURS["Stock"], lw=2)
@@ -57,6 +65,10 @@ def charts(path, title: str, curves: dict, limits, effort, kw, kw_stock, chosen:
     ax.annotate("Stock", (0.98, kw_stock * HP), xytext=(0, 5), textcoords="offset points", ha="right", color=INK)
     ax.set_title("Peak power, hp, against effort", loc="left", fontsize=10, color=INK)
     ax.set_xlabel("effort (0: loads stock already reaches; 1: hard limits)")
+    _finish(fig, axes, plt, path, title)
+
+
+def _finish(fig, axes, plt, path, title) -> None:
     for ax in axes.flat:
         ax.spines[["top", "right"]].set_visible(False)
         ax.tick_params(length=0)

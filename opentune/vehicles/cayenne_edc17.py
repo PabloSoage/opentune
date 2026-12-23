@@ -22,8 +22,20 @@ GEARBOX = ["Tra_trqInMax_C", *(f"Tra_trqMaxGear{g}_CUR" for g in "123456789R")]
 BOOST = [0x80303A30, 0x80303C74, 0x80303EB8, 0x803040FC, 0x80304340, 0x80304584, 0x803047C8, 0x80304C50,
          0x803037EC, 0x803050EC]        # the last two: the targets corrected for air temperature
 
+# Start of the main injection by speed and quantity: siblings chosen by operating mode and temperature.
+TIMING = [0x80295242, 0x80295486, 0x802956ca, 0x8029590e, 0x80295d96, 0x8029621e, 0x802a649a, 0x802a66de,
+          0x802a6922, 0x802a6b66, 0x802a6daa, 0x802a6fee, 0x802a7232, 0x802a7476, 0x802a78fe, 0x802a8006,
+          0x802a824a, 0x802a848e, 0x802a86d2, 0x802a8916, 0x802a8b5a, 0x802a8d9e, 0x802a8fe2, 0x802a9226,
+          0x802b2ebe, 0x802b35c6, 0x802b380a, 0x802b3a4e, 0x802b3c92, 0x802b3ed6, 0x802b411a, 0x802b435e,
+          0x802b45a2, 0x80336da4, 0x80336f60, 0x803371a4, 0x803373e8, 0x803375a4, 0x803377e8, 0x80337a2c,
+          0x80337c70, 0x80337eb4, 0x803380f8, 0x8033833c, 0x80338580, 0x803387c4, 0x80338a08, 0x80338c4c]
+TIMING_READ = 0x802B3A4E            # the one read at full load, warm (found by bisection in the emulator)
 CEILING = {"addr": 0x80306AF4, "x": 0.5, "y": 1, "z": 1}       # hPa by speed and ambient hPa
 CEILINGS = [CEILING, CEILING | {"addr": 0x80348168}]           # and the fallback one, also in force
+
+
+def timing(addr):
+    return {"addr": addr, "x": 0.5, "y": 0.01, "z": 45 / 2048}     # degrees
 
 
 def limit(addr):
@@ -38,7 +50,8 @@ class Cayenne:
     ambient = Ambient(99, 12)                               # the recordings' day
     spread = {"wall": 0.10, "tail": 0.20, "turbo_eff": 0.08, "back": 0.15, "cooler": 0.05, "burn": 0.10,
               "exhaust_speed": 1.0}         # only one hot pull recorded above 3000 rpm
-    space = Space(np.linspace(1.0, 1.36, 19), 9, np.array([1.0, 1.03, 1.06]), np.array([0.0]))
+    space = Space(np.linspace(1.0, 1.36, 19), 9, np.array([1.0, 1.03, 1.06]), np.arange(0.0, 6.5, 1.0))
+    launch, plateau = (1500, 2000), 2500
 
     def __init__(self, files: dict):
         self.files = files
@@ -51,7 +64,8 @@ class Cayenne:
         """Takes the setpoints from this image (stock, or another tune to be judged)."""
         r = image.read
         self.trq2q = r("PhyMod_trq2qBas_MAP")
-        self._soi = r("InjCrv_phiMI1Bas1Temp10_MAP")
+        self._soi = r(timing(TIMING_READ))
+        self.timing_rows = self._soi.x
         self._rail = r("Rail_pSetPointBas0_MAP")
         # at full load the ECU reads the second of these maps (seen in the emulator)
         self._boost = r({"addr": BOOST[1], "x": 0.5, "y": 0.01, "z": 1})
@@ -112,7 +126,7 @@ class Cayenne:
         eng, err = fit.efficiency(eng, n, q, self.boost(n, q), self.rail(n, q), self.soi(n, q), t)
 
         driven = Image(self.files["driven"], self.a2l)      # the calibration in the car while recording
-        there = {"trq2q": driven.read("PhyMod_trq2qBas_MAP"), "soi": driven.read("InjCrv_phiMI1Bas1Temp10_MAP")}
+        there = {"trq2q": driven.read("PhyMod_trq2qBas_MAP"), "soi": driven.read(timing(TIMING_READ))}
         runs = []
         for s in rec:
             ok = np.isfinite(s["rpm"] + s["trq"] + s["boost"] + s["rail"] + s["egt"] + s["air"])
@@ -142,8 +156,9 @@ class Cayenne:
         boost = np.where(self.rpm < 2000, 0, boost)         # below, the turbo has no more to give
         air = stock.air * stock.rpm / 1000
         return make_limits(self.rpm, stock, {
-            "torque": np.interp(self.rpm, [1500, 1750, 2000], [stock.torque[0], 600, 610]),
-            "boost": boost, "rail": 2000.0, "pmax": stock.pmax.max() * 1.10, "egt": stock.egt.max() + 15,
+            "torque": np.interp(self.rpm, [1500, 1750, 2000], [stock.torque[0], 620, 620]),       # what DCF asks
+            # the factory cuts torque from 810 to 830 C; the model has stock itself above that, so: no hotter than stock
+            "boost": boost, "rail": 2000.0, "pmax": stock.pmax.max() * 1.10, "egt": 830.0,
             "pre_turbine": stock.pre_turbine.max() * 1.12, "flow": air.max() * 1.12,
             "lam": np.minimum(stock.lam, 1.08)}, free={"lam": np.minimum(stock.lam, 1.12)})
 
@@ -184,6 +199,10 @@ class Cayenne:
             sea = np.clip((c.y - 850) / 100, 0, 1)[:, None]
             need = np.interp(c.x, self.rpm, tuned.boost * 10, left=0, right=0)
             done.append((f"boost ceiling {ref['addr']:#x}", image.write(ref, np.maximum(c.z, np.minimum(need, c.z + 200) * sea))))
+        early = np.maximum(tuned.soi - self.soi(tuned.rpm, tuned.q), 0)
+        if early.max() > 0.05:
+            for a in TIMING:
+                done.append((f"timing {a:#x}", image.write(timing(a), raised(image.read(timing(a)), self.rpm, stock.q, tuned.q, early))))
         extra = np.maximum(tuned.rail - self.rail(tuned.rpm, tuned.q), 0) * 1000
         for name in [f"Rail_pSetPointBas{i}_MAP" for i in (0, 10, 11)]:
             t = image.read(name)
@@ -200,10 +219,14 @@ class Cayenne:
             if not self.rpm[0] <= n <= self.rpm[-1]:
                 continue
             t0, t1, q0, q1 = (float(np.interp(n, self.rpm, v)) for v in (stock.inner, tuned.inner, stock.q, tuned.q))
-            if t1 - t0 < 12:
+            # The ECU counts no torque above the end of this axis (650 N·m before losses). What a
+            # curve needs past it is asked for at the end, and reported that much short.
+            t1 = min(t1, float(t.y[-1]))
+            if t1 - t0 < 12 and q1 <= self.trq2q(n, t1) + 0.2:
                 continue                                    # that part of the map is in use already
+            t0 = min(t0, t1 - 5)
             above = t.y > t0
-            z[above, j] = q0 + (t.y[above] - t0) * (q1 - q0) / (t1 - t0)
+            z[above, j] = np.maximum(z[above, j], q0 + (t.y[above] - t0) * (q1 - q0) / (t1 - t0))
             up = int(np.searchsorted(t.y, t1))              # exact at the new full load
             w = (t1 - t.y[up - 1]) / (t.y[up] - t.y[up - 1])
             if w > 0.2:
