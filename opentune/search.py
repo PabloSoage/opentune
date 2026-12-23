@@ -38,6 +38,11 @@ class Limits:
         """How far each part is past its limit, as a share of it; negative is room left."""
         return {w: s * (measure(p, w) / self.at(w, p.rpm, effort) - 1) for w, s in WATCHED.items() if w in self.hard}
 
+    def tight(self, effort: float) -> "Limits":
+        """The same, with the hard limits brought back to this effort. Not torque: that one is a
+        figure somebody chose, not one that the model may have wrong."""
+        return Limits(self.rpm, self.base, {w: h if w == "torque" else self.at(w, self.rpm, effort) for w, h in self.hard.items()})
+
     def used(self, p: Point) -> dict:
         """How much of the room between stock and the hard limit each part uses: 0 at the stock
         maximum, 1 at the limit. Where there is no room, being past the limit counts as 2."""
@@ -195,6 +200,32 @@ def reach(eng: Engine, maps, cands, limits: Limits, rpm, stock: Point, want) -> 
             break
         raw, adv, q, got = trial, settle(trial), q2, got2
     return eng.run(rpm, q, boost, np.minimum(maps.rail(rpm, q) * ratio, limits.hard["rail"]), maps.soi(rpm, q) + adv)
+
+
+def squeeze(eng: Engine, maps, cands, limits_of, limits: Limits, rpm, stock: Point, spread: dict, risk=0.05, runs=200):
+    """The most that comes out without putting a part at risk: the highest effort at which no
+    limit but torque (see `tight`) is passed by more than 3 % in more than `risk` of the engines.
+    Returns the curve, its effort and [effort, kW, worst chance] of each one tried."""
+    tried, found = [], None
+    for e in np.linspace(0.1, 1.0, 10):
+        inside = limits.tight(e)
+        p = reach(eng, maps, cands, inside, rpm, stock, np.maximum(inside.hard["torque"], stock.torque))
+        over = robustness(eng, limits_of, stock, p, spread, runs)["past_hard_limit"]
+        chance = max(x for w, x in over.items() if w != "torque")
+        tried.append([float(e), float(p.kw.max()), chance])
+        if chance <= risk and (found is None or p.kw.mean() > found[0].kw.mean()):
+            found = p, float(e)
+    return (*(found or (stock, 0.0)), tried)
+
+
+def holding_back(p: Point, limits: Limits, near=0.93) -> list[str]:
+    """At each speed, the parts that use most of their room (or the one that uses most)."""
+    used = {w: np.broadcast_to(x, p.rpm.shape) for w, x in limits.used(p).items()}
+    out = []
+    for i in range(len(p.rpm)):
+        full = [w for w, x in used.items() if x[i] >= near]
+        out.append(", ".join(full) if full else max(used, key=lambda w: used[w][i]) + " (most used)")
+    return out
 
 
 def best_peak(cands, limits: Limits, rpm, hp: float, above: float) -> float:

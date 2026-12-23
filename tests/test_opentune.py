@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from opentune import fit, search, vehicles
+from opentune import fit, search, timing, vehicles
 from opentune.ecu import Bosch, Denso, Table
 from opentune.engine import Ambient, Engine, Geometry, Params
 
@@ -68,6 +68,23 @@ class Physics(unittest.TestCase):
         p = self.p()
         self.assertLess(float(p.inner) * 4 * np.pi / 4, 45e-6 * 42.8e6 * 0.55)
         self.assertGreater(float(p.bsfc), 180)
+
+    def test_the_heat_adds_up(self):
+        p = self.p()
+        self.assertAlmostEqual(sum(float(x) for x in p.energy.values()), 1, places=6)
+        self.assertAlmostEqual(float(p.efficiency), 3600 / (float(p.bsfc) * 42.8), places=4)
+        self.assertTrue(all(float(x) > 0 for k, x in p.energy.items() if k != "gas exchange"))
+        self.assertLess(float(p.p_comp), float(p.pmax))
+
+    def test_best_timing_is_inside_the_sweep_and_better(self):
+        e = engine()
+        p = e.run(np.array([2000.0, 3500]), 45, 230, 1400, np.array([0.0, 3]))
+        for r in timing.analyse(e, p):
+            self.assertFalse(r["best_at_edge"])
+            self.assertGreaterEqual(r["best"], r["efficiency"])
+            self.assertLessEqual(r["knee_soi"], r["best_soi"])
+            self.assertGreater(r["pmax_per_deg"], 0)
+            self.assertLess(r["egt_per_deg"], 0)
 
     def test_no_torque_from_fuel_without_air(self):
         rich, richer = self.p(q=90), self.p(q=110)
@@ -134,6 +151,18 @@ class Vehicles(unittest.TestCase):
                 else:
                     np.testing.assert_allclose(got.boost, tuned.boost, rtol=0.01)
 
+
+    def test_squeeze_gives_more_than_stock_and_keeps_its_margin(self):
+        v = vehicles.get("astra")
+        eng, _ = v.fit()
+        stock = v.curve(eng)
+        lim = v.limits(stock)
+        c = search.candidates(eng, v, v.rpm, stock, lim, v.space)
+        p, effort, tried = search.squeeze(eng, v, c, v.limits, lim, v.rpm, stock, v.spread, runs=30)
+        self.assertGreater(effort, 0)
+        self.assertGreater(p.kw.max(), stock.kw.max())
+        self.assertLessEqual(next(x for e, _, x in tried if e == effort), 0.05)
+        self.assertLess(max(x.max() for x in lim.tight(effort).excess(p, 1).values()), 0.01)
 
     def test_predicts_the_factory_125_hp_version(self):
         """Same engine and turbo, only more fuel. The model was fitted to the 110 hp one alone."""

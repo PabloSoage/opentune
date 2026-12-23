@@ -79,6 +79,14 @@ class Point:
     pre_turbine: np.ndarray = field(default=None)   # kPa
     pr: np.ndarray = field(default=None)        # compressor pressure ratio
     ca50: np.ndarray = field(default=None)      # deg after top dead centre
+    p_comp: np.ndarray = field(default=None)    # bar at top dead centre with no combustion
+    t_comp: np.ndarray = field(default=None)    # deg C, the same
+    energy: dict = field(default=None)          # where the fuel's heat goes, shares that add up to 1
+
+    @property
+    def efficiency(self):
+        """Brake efficiency: the share of the fuel's heat that reaches the crankshaft."""
+        return self.energy["brake"]
 
 
 class Engine:
@@ -174,7 +182,8 @@ class Engine:
         v_bdc = volume(180.0)
         work += (pres + boost * 1e3 * 1.3) / 2 * (v_bdc - v) - boost * 1e3 * (v_bdc - v_ivc)
         ca50 = start + length * (np.log(2) / a_w) ** (1 / (m + 1))
-        return work, top / 1e5, wall, heat, ca50
+        squeeze = (v_ivc / clearance) ** 0.33
+        return work, top / 1e5, wall, heat, ca50, p_ivc * squeeze * v_ivc / clearance / 1e5, t_ivc * squeeze - 273.15
 
     # -- the whole engine -------------------------------------------------------------
     def run(self, rpm, q, boost, rail, soi, fresh=None) -> Point:
@@ -184,7 +193,7 @@ class Engine:
         pr = boost / (amb.kpa - 1.5 * (rpm / 4000) ** 2)        # the air filter's loss
         t2 = self.charge_k(pr)
         air = self.air_mg(rpm, boost)
-        work, pmax, wall, heat, ca50 = self._cycle(rpm, air, q, rail, soi, boost, t2, air if fresh is None else np.minimum(fresh, air))
+        work, pmax, wall, heat, ca50, p_comp, t_comp = self._cycle(rpm, air, q, rail, soi, boost, t2, air if fresh is None else np.minimum(fresh, air))
         gas = (air + q) * 1e-6
         per_s = g.cylinders * rpm / 120
         # exhaust enthalpy: what came in, plus the fuel, less the work and the wall
@@ -207,5 +216,10 @@ class Engine:
         torque = inner - self.drag(rpm) - pump - hydraulic
         kw = torque * rpm / 9549.3
         fuel = q * 1e-3 * per_s * 3600                           # g/h
+        per_nm = 4 * np.pi / g.cylinders / (q * 1e-6 * LHV)      # torque to share of the fuel's heat
+        energy = {"brake": torque * per_nm, "friction": self.drag(rpm) * per_nm, "gas exchange": pump * per_nm,
+                  "high-pressure pump": hydraulic * per_nm, "walls": wall / (q * 1e-6 * LHV),
+                  "unburnt": 1 - heat / (q * 1e-6 * LHV)}
+        energy["exhaust"] = 1 - sum(energy.values())             # and what the anchoring corrects
         return Point(rpm, q, boost, rail, soi, air, (air if fresh is None else fresh) / (AFR * q), inner, torque, kw,
-                     fuel / np.maximum(kw, 1e-3), pmax, t3 - 273.15, t3 * (1 - share) - 273.15, p3, pr, ca50)
+                     fuel / np.maximum(kw, 1e-3), pmax, t3 - 273.15, t3 * (1 - share) - 273.15, p3, pr, ca50, p_comp, t_comp, energy)

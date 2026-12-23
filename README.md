@@ -27,6 +27,8 @@ Private for now. No firmware, A2L file or recording is part of this repository: 
    - The optimum weighs power gained against effort squared. That square is a judgement; `--weight` changes it.
    - *With a goal* (`--target 150 330`, or `--match another-tune.bin`): the least strained way to it, and how much of the
      room between stock and each hard limit it takes. Timing is limited to what the rows of the map can hold.
+   - *Squeezed* (`--squeeze`): the most that comes out while each limit is respected (within 3 %) in 95 % of the engines
+     tried, and which part holds it back at each speed. Torque is left out of that chance: it is a chosen figure.
 5. **Robustness.** The result is run again on 200 engines that differ in what the fit does not pin down.
 6. **Write** (`vehicles/*.py`). Through the ECU's own limiters and in its own torque scale, so the gearbox, the stability
    control and the displays are told the truth.
@@ -45,6 +47,8 @@ python -m opentune cayenne --judge another-tune.bin       # table, work/cayenne/
 python -m opentune.verify cayenne                         # the candidate in the emulator
 python -m opentune astra --target 150 330                 # a goal: hp and N·m; results in work/astra/goal
 python -m opentune cayenne --match another-tune.bin       # a goal: the torque of another tune, at every speed
+python -m opentune astra --squeeze                        # the most without putting a part at risk; work/astra/squeeze
+python -m opentune.timing astra/squeeze                   # injection timing and efficiency of its curves
 python -m opentune.verify astra/goal
 python -m unittest discover tests
 ```
@@ -64,6 +68,9 @@ A new one needs a class with the methods of `vehicles/astra_a17dtj.py`: setpoint
 
 - **Exhaust temperature at high speed.** The Cayenne has one hot pull recorded above 3000 rpm.
 - **Cylinder pressure.** Never measured; only its change from stock means something.
+- **Efficiency.** `opentune.timing` sweeps the start of injection at each speed: best timing, what the curve gives away,
+  what a degree costs in cylinder pressure and saves in exhaust heat, CA50, compression pressure and temperature, and where
+  the fuel's heat goes. Full load only; "exhaust" is the remainder, so it also takes what the anchoring corrects.
 - **Timing** goes up to 6° ahead of stock. Its gain, its cost in cylinder pressure and the extra NOx and noise (not
   modelled) have not been measured on any engine.
 - **Independent check.** The Astra profile, fitted to the 110 hp engine alone, gives 124 hp and 277 N·m with the factory
