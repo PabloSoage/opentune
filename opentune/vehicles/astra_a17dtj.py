@@ -1,0 +1,162 @@
+"""Opel Astra J 1.7 CDTI, A17DTJ (110 hp), Denso on SH7059, AX36NCLSW420."""
+from __future__ import annotations
+
+import glob
+import re
+
+import numpy as np
+
+from .. import fit
+from ..ecu import A2L, Image
+from ..engine import Ambient, Engine, Geometry, Params
+from ..search import Space, make_limits
+
+DENSITY = 0.835                 # mg/mm3
+CHANNELS = dict(rpm="0x000C", q="0x3233", map="0x2002", maf="0x0010", egt="0x303A", rail="0x0023", egr="0x1152")
+
+
+class Astra:
+    name = "Opel Astra J 1.7 CDTI A17DTJ (Denso, AX36NCLSW420)"
+    rpm = np.array([1400, 1600, 1800, 2000, 2300, 2500, 2800, 3000, 3250, 3500, 3750, 4000, 4200, 4400.0])
+    geometry = Geometry(4, 0.079, 0.086, 0.135, 18.0)       # rod and compression: assumed
+    ambient = Ambient(100, 20)
+    spread = {"wall": 0.10, "tail": 0.20, "turbo_eff": 0.08, "back": 0.30, "cooler": 0.05, "burn": 0.10}
+    space = Space(np.linspace(1.0, 1.36, 19), 9, np.array([1.0, 1.04, 1.08]), np.array([0.0]))
+    clutch = 330.0              # N·m, the owner's ceiling; 280 in first, second and reverse
+
+    def __init__(self, files: dict):
+        self.files = files
+        self.a2l = A2L(files["a2l"])
+        self.image = Image(files["stock"], self.a2l)
+        self.use(self.image)
+
+    def use(self, image: Image):
+        r = image.read
+        self.q2trq = r("Trq_IqToTrq_MAP")
+        self._soi = r("Fn_RpmIq_09B450_MAP")                # taken for main timing: see the docs
+        self._rail = r("Rail_Target3_MAP")                # the one read when warm (seen in the emulator)
+        self._rail_top = r("Rail_Limit_MAP")
+        self._boost = [r("Bst_Target_MAP"), r("Bst_Press_MAP")]
+        self._ratio = r("Bst_PressRatioLim_MAP")
+        self._caps = [r("Lim_IqGear_u16_MAP"), r("Lim_IqGear_f32_MAP")]
+        self._demand = r("Trq_DrvDem_G4_MAP")
+        self._trq2iq = r("Trq_TrqToIq_MAP")
+        return self
+
+    def soi(self, rpm, q):
+        return self._soi(rpm, q / DENSITY)
+
+    def rail(self, rpm, q):
+        mm3 = q / DENSITY
+        return np.minimum(self._rail(rpm, mm3), self._rail_top(rpm, mm3)) * 10      # bar
+
+    def boost(self, rpm, q):
+        return np.minimum(self._boost[0](rpm, q / DENSITY), self._ratio(rpm, self.ambient.kpa) * self.ambient.kpa)
+
+    def cap(self, rpm):
+        """Full-load fuel in fourth, mm3: the lowest of demand and the two gear limits."""
+        demand = self._trq2iq(rpm, self._demand(rpm, 100.0))
+        return np.minimum.reduce([demand] + [c(rpm, 4.0) for c in self._caps])
+
+    def curve(self, eng: Engine, mm3=None):
+        q = (self.cap(self.rpm) if mm3 is None else mm3) * DENSITY
+        return eng.run(self.rpm, q, self.boost(self.rpm, q), self.rail(self.rpm, q), self.soi(self.rpm, q))
+
+    @staticmethod
+    def drag(rpm):
+        """Total losses, assumed: they make the ECU's own torque map meet the 81 kW and 260 N·m
+        of the data sheet."""
+        return np.interp(rpm, [1000, 2000, 3000, 4000, 4500], [15, 20, 27, 35, 40])
+
+    def _recordings(self):
+        for f in sorted(glob.glob(self.files["recordings"])):
+            z = np.load(f)
+            have = {k[:-2] for k in z.files}
+            if not {CHANNELS[k] for k in ("rpm", "q", "map", "maf", "egt")} <= have:
+                continue
+            clock = z[CHANNELS["rpm"] + "|t"]
+            t = np.arange(clock[0], clock[-1], 0.5)
+            yield {"t": t} | {k: np.interp(t, z[i + "|t"], z[i + "|v"]) if i in have else np.full(len(t), np.nan)
+                              for k, i in CHANNELS.items()}
+
+    def fit(self):
+        time = self.image.read("Inj_Time_MAP")              # ms, MPa x mm3
+        eng = Engine(self.geometry, Params(back=0.006), lambda n, q, bar: time(bar / 10, q / DENSITY) * 6e-3 * n,
+                     self.drag, self.ambient)
+        rec = list(self._recordings())
+        every = lambda k: np.concatenate([r[k] for r in rec])
+        rpm, q = every("rpm"), every("q")
+        air = every("maf") * 1000 / np.maximum(rpm / 30, 1)
+        full = (q > 48) & (np.nan_to_num(every("egr")) < 5) & (rpm > 1400)
+        eng = eng.with_params(ve=fit.volumetric(eng, rpm, every("map"), air, full,
+                                                [1400, 1600, 1800, 2000, 2250, 2500, 2800, 3200, 4000]))
+        n, mm3 = (a.ravel() for a in np.meshgrid(np.array([1600, 2000, 2500, 3000, 3500, 4000.0]),
+                                                 np.array([35, 40, 45, 50, 55.0])))
+        x = mm3 * DENSITY
+        eng, err = fit.efficiency(eng, n, x, self.boost(n, x), self.rail(n, x), self.soi(n, x), self.q2trq(n, mm3))
+        runs = []
+        for r in rec:
+            r = {k: v[::4] for k, v in r.items()}
+            x = np.maximum(r["q"] * DENSITY, 1.0)
+            n = np.maximum(r["rpm"], 700)
+            rail = np.where(np.isfinite(r["rail"]), r["rail"] * 10, self.rail(n, x))
+            runs.append(dict(t=r["t"], rpm=n, q=x, boost=np.maximum(r["map"], 90), rail=np.maximum(rail, 250),
+                             soi=self.soi(n, x), egt=r["egt"], fresh=np.maximum(r["maf"] * 3e4 / n, 60)))
+        eng, lag, model, seen = fit.exhaust(eng, runs, "post_turbine")
+        hot = seen > 400
+        stock = self.curve(eng)
+        eng, trim = eng.anchored(stock, self.q2trq(self.rpm, stock.q / DENSITY), self.drag(self.rpm))
+        return eng, {"torque_rms_pct": float(np.sqrt((err ** 2).mean()) * 100),
+                     "trim_pct": [round(float(v) * 100, 1) for v in trim],
+                     "egt_bias_hot": float(np.median((model - seen)[hot])), "egt_points_hot": int(hot.sum()),
+                     "egt_p90_all": float(np.percentile(abs(model - seen), 90)), "lag": [float(v) for v in lag]}
+
+    def limits(self, stock):
+        boost = self._ratio(self.rpm, self.ambient.kpa) * self.ambient.kpa
+        boost = np.where(self.rpm < 2000, 0, boost)         # below, the turbo has no more to give
+        air = stock.air * stock.rpm / 1000
+        torque = np.interp(self.rpm, [1400, 1600, 2000, 2300], [stock.torque[0], stock.torque[1], 300, self.clutch])
+        return make_limits(self.rpm, stock, {
+            "torque": torque, "boost": boost, "rail": self._rail_top(self.rpm, 70.0) * 10,
+            "pmax": stock.pmax.max() * 1.10, "egt": stock.egt.max() + 30,
+            "pre_turbine": stock.pre_turbine.max() * 1.12, "flow": air.max() * 1.12,
+            "lam": np.minimum(stock.lam, 1.20)}, free={"lam": np.minimum(stock.lam, 1.25)})
+
+    def write(self, image: Image, stock, tuned) -> list[tuple[str, int]]:
+        done = []
+        old, new = stock.q / DENSITY, tuned.q / DENSITY
+        up = np.maximum(new - old, 0)
+        inside = lambda x: (x >= self.rpm[0]) & (x <= self.rpm[-1])
+        for name in ("Lim_IqGear_u16_MAP", "Lim_IqGear_f32_MAP"):
+            t = image.read(name)
+            want = np.interp(t.x, self.rpm, new)
+            high = t.y >= 3                                 # first, second, reverse and neutral stay stock
+            z = np.where(high[:, None] & inside(t.x), np.maximum(t.z, np.minimum(want, t.z + 12)), t.z)
+            done.append((name, image.write(name, z)))
+        inner = self.q2trq(self.rpm, new) * 1.01
+        for g in range(3, 7):
+            name = f"Trq_DrvDem_G{g}_MAP"
+            t = image.read(name)
+            rows = np.clip((t.y - 60) / 20, 0, 1)[:, None]  # only the last part of the pedal
+            want = np.where(inside(t.x), np.interp(t.x, self.rpm, inner), 0)
+            done.append((name, image.write(name, t.z + rows * np.maximum(want - t.z, 0))))
+        for name in ("Bst_Target_MAP", "Bst_Press_MAP"):
+            t = image.read(name)
+            gap = np.maximum(tuned.boost - t(self.rpm, new), 0) if name == "Bst_Target_MAP" else \
+                np.maximum(tuned.boost - self.boost(self.rpm, tuned.q), 0)
+            done.append((name, image.write(name, lifted(t, self.rpm, old, new, gap))))
+        gap = np.maximum(tuned.rail - self.rail(self.rpm, tuned.q), 0) / 10
+        for i in range(1, 5):
+            name = f"Rail_Target{i}_MAP"
+            t = image.read(name)
+            done.append((name, image.write(name, lifted(t, self.rpm, old, new, gap))))
+        done.append(("fuel raised, mm3 (max)", int(round(up.max()))))
+        return done
+
+
+def lifted(t, rpm, q_from, q_to, delta):
+    lo, hi, d = (np.interp(t.x, rpm, v) for v in (q_from * 0.85, q_to, delta))
+    hi = np.minimum(hi, t.y[-1])                            # the map may end before the new full load
+    lo = np.minimum(lo, hi * 0.9)
+    d = np.where((t.x < rpm[0]) | (t.x > rpm[-1]), 0, d)
+    return t.z + d * np.clip((t.y[:, None] - lo) / np.maximum(hi - lo, 1), 0, 1)

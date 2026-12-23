@@ -1,0 +1,131 @@
+"""Run with: python -m unittest discover tests. Tests that need the firmware images skip without local.toml."""
+import struct
+import unittest
+
+import numpy as np
+
+from opentune import fit, search, vehicles
+from opentune.ecu import Bosch, Denso, Table
+from opentune.engine import Ambient, Engine, Geometry, Params
+
+LOCAL = (vehicles.ROOT / "local.toml").exists()
+
+
+def engine(**kw):
+    return Engine(Geometry(4, 0.08, 0.09, 0.14, 17), Params(**kw), lambda n, q, bar: q / bar * 0.09 * n,
+                  lambda n: 0.01 * n, Ambient())
+
+
+class Maps(unittest.TestCase):
+    def test_lookup_interpolates_and_holds_the_edges(self):
+        t = Table("t", np.array([0.0, 10]), np.array([0.0, 100]), np.array([[0.0, 10], [100, 110]]))
+        self.assertAlmostEqual(float(t(5, 50)), 55)
+        self.assertAlmostEqual(float(t(-5, 500)), 100)
+        c = Table("c", np.array([0.0, 10, 20]), None, np.array([1.0, 3, 3]))
+        self.assertAlmostEqual(float(c(5)), 2)
+
+
+class Checksums(unittest.TestCase):
+    def test_denso(self):
+        d = bytearray(np.random.default_rng(1).bytes(0x180000))
+        d[0x7010:0x701A] = b"AX36NCLSW4"
+        d[0x701A:0x701C] = b"20"
+        for h, (a, b) in zip(Denso.HEADERS, [(0x8000, 0x8FFF), (0x9000, 0x9FFF), (0xA000, 0xAFFF), (0xB000, 0xBFFF)]):
+            struct.pack_into(">II", d, h, a, b)
+        e = Denso(bytes(d))
+        self.assertFalse(e.checksums_ok(d))
+        e.fix(d)
+        self.assertTrue(e.checksums_ok(d))
+
+    def test_bosch(self):
+        d = bytearray(0x400000)
+        d[0x10:0x20] = b"10SW0000001248XX"
+        d[0x20:0x22] = b"XX"
+        d[0x1000:0x1100] = bytes(range(256))
+        for h, (a, b) in zip(Bosch.HEADERS, [(0x1000, 0x1FFF), (0x3000, 0x3FFF)]):
+            struct.pack_into("<II", d, h + 0x38, Bosch.base + a, Bosch.base + b)
+        e = Bosch(bytes(d))
+        e.fix(d)
+        self.assertTrue(e.checksums_ok(d))
+        d[0x1001] ^= 1
+        self.assertFalse(e.checksums_ok(d))
+
+
+class Physics(unittest.TestCase):
+    def setUp(self):
+        self.p = lambda **k: engine().run(*(k.get(n, d) for n, d in (("rpm", 2500), ("q", 45), ("boost", 230), ("rail", 1400), ("soi", 5))))
+
+    def test_directions(self):
+        base = self.p()
+        self.assertGreater(self.p(q=50).torque, base.torque)
+        self.assertGreater(self.p(q=50).egt, base.egt)
+        self.assertGreater(self.p(soi=9).pmax, base.pmax)
+        self.assertLess(self.p(soi=9).egt, base.egt)
+        self.assertLess(self.p(boost=250).egt, base.egt)
+        self.assertGreater(self.p(boost=250).pre_turbine, base.pre_turbine)
+
+    def test_energy_is_not_created(self):
+        p = self.p()
+        self.assertLess(float(p.inner) * 4 * np.pi / 4, 45e-6 * 42.8e6 * 0.55)
+        self.assertGreater(float(p.bsfc), 180)
+
+    def test_no_torque_from_fuel_without_air(self):
+        rich, richer = self.p(q=90), self.p(q=110)
+        self.assertLess(float(richer.torque / rich.torque), 1.02)
+
+    def test_anchoring_gives_the_ecu_torque(self):
+        e = engine()
+        n = np.array([1500.0, 2500, 3500])
+        s = e.run(n, 45, 230, 1400, 5)
+        a, _ = e.anchored(s, np.array([250.0, 260, 230]), np.array([20.0, 25, 30]))
+        r = a.run(n, 45, 230, 1400, 5)
+        np.testing.assert_allclose(r.inner, [250, 260, 230], rtol=1e-6)
+        np.testing.assert_allclose(r.torque, [230, 235, 200], rtol=1e-6)
+
+
+class Search(unittest.TestCase):
+    def test_smooth_never_rises_above(self):
+        y = np.array([1, 5, 2, 6, 6, 3.0])
+        self.assertTrue((search.smooth(y) <= y + 1e-12).all())
+
+    def test_optimum_weighs_effort(self):
+        e = np.linspace(0, 1, 101)
+        kw = 100 + 10 * e
+        self.assertAlmostEqual(e[search.optimum(e, kw, 100)], 0.5, places=2)
+        self.assertLess(search.optimum(e, kw, 100, weight=3), search.optimum(e, kw, 100))
+
+    def test_lag_settles(self):
+        t = np.arange(0, 100.0)
+        self.assertAlmostEqual(fit.lagged(t, np.r_[0, np.ones(99)], 5)[-1], 1, places=6)
+
+
+@unittest.skipUnless(LOCAL, "needs local.toml and the images")
+class Vehicles(unittest.TestCase):
+    def test_candidate_stays_inside_the_limits_and_its_checksums_hold(self):
+        for name in ("cayenne", "astra"):
+            with self.subTest(name):
+                from opentune.ecu import Image
+                v = vehicles.get(name)
+                self.assertTrue(v.image.ecu.checksums_ok(v.image.data))
+                eng, quality = v.fit()
+                self.assertLess(quality["torque_rms_pct"], 4)
+                stock = v.curve(eng)
+                lim = v.limits(stock)
+                c = search.candidates(eng, v, v.rpm, stock, lim, v.space)
+                tuned = search.curve(eng, v, c, lim, v.rpm, stock, 0.3)
+                self.assertLess(max(x.max() for x in lim.excess(tuned, 1).values()), 0.005)
+                self.assertGreater(tuned.kw.max(), stock.kw.max())
+                image = Image(v.image.path, v.a2l)
+                v.write(image, stock, tuned)
+                image.ecu.fix(image.data)
+                self.assertTrue(image.ecu.checksums_ok(image.data))
+                v.use(image)
+                got = v.curve(eng)
+                if name == "astra":
+                    np.testing.assert_allclose(got.q[1:-1], tuned.q[1:-1], rtol=0.02)
+                else:
+                    np.testing.assert_allclose(got.boost, tuned.boost, rtol=0.01)
+
+
+if __name__ == "__main__":
+    unittest.main()

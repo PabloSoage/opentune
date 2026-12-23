@@ -1,0 +1,15 @@
+# Copy to local.toml (ignored by git). Images and recordings stay out of this repository.
+[cayenne]
+a2l = "path/to/C1248TDFD-full.a2l"
+stock = "path/to/stock-read.bin"
+driven = "path/to/the-image-in-the-car-while-recording.bin"
+recordings = "path/to/recordings/*.gz"
+bench = "path/to/tc179x bench/plena.sh"       # only for opentune.verify
+sh = "path/to/sh"
+
+[astra]
+a2l = "path/to/AX36NCLSW420-full.a2l"
+stock = "path/to/stock-flash.bin"
+recordings = "path/to/recordings/*.npz"
+emulator = "path/to/injection-scenarios"        # only for opentune.verify
+eeprom = "path/to/eeprom.bin"
