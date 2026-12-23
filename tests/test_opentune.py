@@ -195,16 +195,19 @@ class Vehicles(unittest.TestCase):
                 lim = v.limits(stock, eng)
                 c = search.candidates(eng, v, v.rpm, stock, lim, v.space)
                 if name == "astra":
-                    top = search.best_peak(c, lim, v.rpm, 150, 3000)
-                    goal = search.wanted(v.rpm, stock, 150, 330, v.launch, v.plateau, top)
+                    p, goal = search.meet(eng, v, c, lim, v.rpm, stock, 150, 330, v.launch, v.plateau)
+                    self.assertGreater(p.kw.max() * 1.35962, 149)
+                    self.assertGreater(p.torque.max(), 329)
                 else:
                     v.use(Image(v.files["driven"], v.a2l))
                     goal = np.maximum(v.curve(eng).torque, stock.torque)
                     v.use(v.image)
-                p = search.reach(eng, v, c, lim, v.rpm, stock, goal)
+                if name == "cayenne":
+                    p = search.reach(eng, v, c, lim, v.rpm, stock, goal)
                 self.assertLess(max(x.max() for x in lim.excess(p, 1).values()), 0.01)
                 high = v.rpm >= 2000
-                self.assertLess((goal - p.torque)[high].max(), 0.01 * goal.max())
+                # the two figures are the goal; the straight line between them may sag a little
+                self.assertLess((goal - p.torque)[high].max(), (0.03 if name == "astra" else 0.01) * goal.max())
                 image = Image(v.image.path, v.a2l)
                 v.write(image, stock, p)
                 v.use(image)

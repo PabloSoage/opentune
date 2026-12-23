@@ -44,13 +44,12 @@ def main() -> None:
         v.use(v.image)
         o.judge = o.judge or o.match
     elif o.target:
-        top = search.best_peak(cands, limits, v.rpm, o.target[0], v.plateau + 500)
-        goal = search.wanted(v.rpm, stock, *o.target, v.launch, v.plateau, top)
+        met, goal = search.meet(eng, v, cands, limits, v.rpm, stock, *o.target, v.launch, v.plateau)
     k = search.optimum(effort, mean, stock.kw.mean(), o.weight) if o.effort is None else int(np.argmin(abs(effort - o.effort)))
     best = curves[k]
     print(f"{sum(len(c.q) for c in cands)} combinations; " + ("least strain for a goal" if goal is not None else "squeeze" if o.squeeze else f"effort {effort[k]:.2f}"))
     if goal is not None:
-        best = search.reach(eng, v, cands, limits, v.rpm, stock, goal)
+        best = met if o.target else search.reach(eng, v, cands, limits, v.rpm, stock, goal)
         print("short of the goal by, N·m:", {int(n): round(float(x)) for n, x in zip(v.rpm, goal - best.torque) if x > 1.5} or "nowhere")
     if o.squeeze:
         best, level, tried = search.squeeze(eng, v, cands, v.limits, limits, v.rpm, stock, v.spread)

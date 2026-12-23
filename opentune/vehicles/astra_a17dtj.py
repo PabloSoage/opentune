@@ -13,7 +13,15 @@ from ..engine import Ambient, Engine, Geometry, Params, Point
 from ..search import Space, make_limits
 
 DENSITY = 0.835                 # mg/mm3
-CHANNELS = dict(rpm="0x000C", q="0x3233", map="0x2002", maf="0x0010", egt="0x303A", rail="0x0023", egr="0x1152")
+# Rail and start of the main injection come each from four maps by speed and quantity, blended by
+# coolant temperature. These are the last two, for 20 C and up to `from`, and from `to` on.
+RAIL = dict(cooler="Rail_Target3_MAP", hot="Rail_Target4_MAP", span=(78, 83))
+TIMING = dict(cooler="Sys_Var3F120Sf9_MAP", hot="Fn_RpmIq_09D008_MAP", span=(80, 85))
+# The firmware adds corrections. Read in the emulator at full load: they follow speed alone, not
+# fuel, boost, intake air or altitude. What it applies is held at 20 degrees.
+ADDED = ([1400, 1600, 2000, 2300, 2500, 2800, 3000, 3250, 3500, 4000, 4400],
+         [2.96, 3.0, 3.0, 2.99, 2.97, 2.78, 2.53, 1.48, 0.67, 0.09, 0.0])
+CHANNELS = dict(coolant="0x0005", rpm="0x000C", q="0x3233", map="0x2002", maf="0x0010", egt="0x303A", rail="0x0023", egr="0x1152")
 
 
 class Astra:
@@ -22,8 +30,10 @@ class Astra:
     geometry = Geometry(4, 0.079, 0.086, 0.135, 18.0)       # rod and compression: assumed
     ambient = Ambient(100, 20)
     spread = {"wall": 0.10, "tail": 0.20, "turbo_eff": 0.08, "back": 0.30, "cooler": 0.05, "burn": 0.10}
-    space = Space(np.linspace(1.0, 1.60, 31), 9, np.array([1.0, 1.05, 1.10]), np.arange(0.0, 6.5, 1.0))
+    # rail stays: once warm the factory already runs it at its own limit map
+    space = Space(np.linspace(1.0, 1.60, 31), 9, np.array([1.0]), np.arange(0.0, 6.5, 1.0))
     launch, plateau = (1600, 2000), 2500
+    coolant = 90.0              # C, for the full-load curves: an engine fully warm
     clutch = 330.0              # N·m, the owner's ceiling; 280 in first, second and reverse
 
     def __init__(self, files: dict):
@@ -37,9 +47,8 @@ class Astra:
         r = image.read
         self.q2trq = r("Trq_IqToTrq_MAP")
         self._opening = r("Inj_Time_MAP")
-        self._soi = r("Fn_RpmIq_09B450_MAP")                # taken for main timing: see the docs
-        self.timing_rows = self._soi.x
-        self._rail = r("Rail_Target3_MAP")                # the one read when warm (seen in the emulator)
+        self._soi, self._rail = ([r(m["cooler"]), r(m["hot"])] for m in (TIMING, RAIL))
+        self.timing_rows = self._soi[1].x
         self._rail_top = r("Rail_Limit_MAP")
         self._boost = [r("Bst_Target_MAP"), r("Bst_Press_MAP")]
         self._ratio = r("Bst_PressRatioLim_MAP")
@@ -50,12 +59,16 @@ class Astra:
         self._trq2iq = r("Trq_TrqToIq_MAP")
         return self
 
-    def soi(self, rpm, q):
-        return self._soi(rpm, q / DENSITY)
+    def _blend(self, maps, span, rpm, mm3, coolant):
+        hot = np.interp(self.coolant if coolant is None else coolant, span, (0, 1))
+        return maps[0](rpm, mm3) * (1 - hot) + maps[1](rpm, mm3) * hot
 
-    def rail(self, rpm, q):
+    def soi(self, rpm, q, coolant=None):
+        return np.minimum(self._blend(self._soi, TIMING["span"], rpm, q / DENSITY, coolant) + np.interp(rpm, *ADDED), 20)
+
+    def rail(self, rpm, q, coolant=None):
         mm3 = q / DENSITY
-        return np.minimum(self._rail(rpm, mm3), self._rail_top(rpm, mm3)) * 10      # bar
+        return np.minimum(self._blend(self._rail, RAIL["span"], rpm, mm3, coolant), self._rail_top(rpm, mm3)) * 10      # bar
 
     def inlet(self, rpm, q):
         """Pressure at the compressor, kPa: the ECU takes the air filter's loss off, by fuel x speed."""
@@ -119,9 +132,9 @@ class Astra:
             r = {k: v[::4] for k, v in r.items()}
             x = np.maximum(r["q"] * DENSITY, 1.0)
             n = np.maximum(r["rpm"], 700)
-            rail = np.where(np.isfinite(r["rail"]), r["rail"] * 10, self.rail(n, x))
+            rail = np.where(np.isfinite(r["rail"]), r["rail"] * 10, self.rail(n, x, r["coolant"]))
             runs.append(dict(t=r["t"], rpm=n, q=x, boost=np.maximum(r["map"], 90), rail=np.maximum(rail, 250),
-                             soi=self.soi(n, x), egt=r["egt"], fresh=np.maximum(r["maf"] * 3e4 / n, 60)))
+                             soi=self.soi(n, x, r["coolant"]), egt=r["egt"], fresh=np.maximum(r["maf"] * 3e4 / n, 60)))
         eng, lag, model, seen = fit.exhaust(eng, runs, "post_turbine")
         hot = seen > 400
         stock = self.curve(eng)
@@ -180,8 +193,8 @@ class Astra:
         done.append((name, image.write(name, np.where((t.y >= 95)[:, None], np.maximum(t.z, need), t.z))))
         early = np.maximum(tuned.soi - self.soi(self.rpm, tuned.q), 0)
         if early.max() > 0.05:
-            name = "Fn_RpmIq_09B450_MAP"
-            done.append((name, image.write(name, lifted(image.read(name), self.rpm, old, new, early))))
+            for name in (TIMING["cooler"], TIMING["hot"]):
+                done.append((name, image.write(name, lifted(image.read(name), self.rpm, old, new, early))))
         # fuel allowed by rail pressure: only from 90 % of the pressure asked for, so a rail that
         # does not keep up still cuts fuel as it does now
         for name in ("Lim_IqRail_MAP", "Lim_IqPressSf7_MAP"):
@@ -189,8 +202,7 @@ class Astra:
             want, asked = (np.where(inside(t.x), np.interp(t.x, self.rpm, y), z) for y, z in ((new * 1.01, 0), (tuned.rail / 10, 1e9)))
             done.append((name, image.write(name, np.where(t.y[:, None] >= asked * 0.9, np.maximum(t.z, want), t.z))))
         gap = np.maximum(tuned.rail - self.rail(self.rpm, tuned.q), 0) / 10
-        for i in range(1, 5):
-            name = f"Rail_Target{i}_MAP"
+        for name in (RAIL["cooler"], RAIL["hot"]):
             t = image.read(name)
             done.append((name, image.write(name, lifted(t, self.rpm, old, new, gap))))
         done.append(("fuel raised, mm3 (max)", int(round(up.max()))))

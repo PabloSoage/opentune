@@ -74,7 +74,9 @@ A new one needs a class with the methods of `vehicles/astra_a17dtj.py`: setpoint
 - **Timing** goes up to 6° ahead of stock. Its gain, its cost in cylinder pressure and the extra NOx and noise (not
   modelled) have not been measured on any engine.
 - **Factory loads.** On the Astra the parts are the same in the 110 and the 125 hp versions, so "what the factory already
-  allows" is the worst of both. The profile, fitted to the 110 alone, gives the 125 its 124 hp and 277 N·m (280 in the book).
+  allows" is the worst of both. The profile, fitted to the 110 alone, gives the 125 its 125 hp and 279 N·m (280 in the book).
+- **Coolant.** The Astra blends its rail and timing maps by coolant temperature. Curves are for a warm engine (90 °C); the
+  recordings are read with the temperature they had.
 - **Other tunes** may stretch the injector opening map, so more fuel comes out than the ECU counts. `injector.py` works out
   the real quantity against the factory map; judging a tune by what its ECU publishes flatters its efficiency.
 - **Close to lambda 1** the model gives extra fuel almost no torque. The separate engine model of tc179x-emu gives it nearly

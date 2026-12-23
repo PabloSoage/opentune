@@ -205,7 +205,7 @@ def reach(eng: Engine, maps, cands, limits: Limits, rpm, stock: Point, want) -> 
     # with the timing settled, what is still short gets the least boost and rail that make it up
     for i in np.where(got < want - 0.5)[0]:
         for b in np.linspace(boost[i], limits.hard["boost"][i], 9):
-            for r in np.unique(np.append(np.linspace(1.0, 1.10, 5), ratio[i])):
+            for r in np.unique(np.append(np.linspace(1.0, maps.space.rail.max(), 5), ratio[i])):
                 x, t = fuel(i, b, r, adv[i])
                 if got[i] < want[i] - 0.5 and t > got[i] + 0.1:
                     q[i], got[i], boost[i], ratio[i] = x, t, b, r
@@ -238,13 +238,20 @@ def holding_back(p: Point, limits: Limits, near=0.93) -> list[str]:
     return out
 
 
-def best_peak(cands, limits: Limits, rpm, hp: float, above: float) -> float:
-    """The speed, from `above` on, where this power strains the parts least."""
+def meet(eng: Engine, maps, cands, limits: Limits, rpm, stock: Point, hp: float, nm: float, launch, plateau: float):
+    """The curve with these two figures, and the torque it was asked. The power peak is put at each
+    speed that can give it, the three least strained, and the one that falls least short stays."""
     cost = []
     for n, c in zip(rpm, cands):
-        ok = (n >= above) & (c.kw * 1.35962 >= hp)
+        ok = (n >= plateau + 500) & (c.kw * 1.35962 >= hp)
         cost.append(np.where(ok, sum(strain(c, limits)), np.inf).min())
-    return float(rpm[int(np.argmin(cost))]) if np.isfinite(min(cost)) else float(rpm[int(np.argmax([c.kw.max() for c in cands]))])
+    peaks = [i for i in np.argsort(cost)[:3] if np.isfinite(cost[i])] or [int(np.argmax([c.kw.max() for c in cands]))]
+    tried = []
+    for i in peaks:
+        want = wanted(rpm, stock, hp, nm, launch, plateau, float(rpm[i]))
+        p = reach(eng, maps, cands, limits, rpm, stock, want)
+        tried.append((max(hp - p.kw.max() * 1.35962, 0) * 10 + np.maximum(want - p.torque, 0).sum(), len(tried), p, want))
+    return min(tried)[2:]
 
 
 def optimum(effort, kw, kw_stock, weight=1.0) -> int:

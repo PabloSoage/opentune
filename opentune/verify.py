@@ -58,7 +58,7 @@ def cayenne(files: dict, work: Path, image: Path, points=(1500, 2000, 2500, 3000
         return [r for rows in pool.map(run, points) for r in rows]
 
 
-WATCH = {"FFFF0D60": "fuel", "FFFF0E70": "fuel_limit", "FFFEFE84": "boost", "FFFEF924": "rail", "FFFF1D8C": "soi",
+WATCH = {"FFFF0D60": "fuel", "FFFF0E70": "fuel_limit", "FFFEFE84": "boost", "FFFEF924": "rail", "FFFF3974": "soi",
          "FFFEFE90": "boost_map", "FFFEFE94": "boost_cap"}
 
 
@@ -86,7 +86,8 @@ def astra(files: dict, work: Path, image: Path, points=(1600, 2000, 2500, 3000, 
         rpm, name, flash = job
         follow = folder / f"follow-{rpm}.csv"
         cmd = [files["emulator"], "accel", "--flash", flash, "--eeprom", files["eeprom"], "--gear", "4", "--rpm", str(rpm),
-               "--pedal-csv", str(pedal), "--follow", str(follow), "--every", "50"]
+               "--pedal-csv", str(pedal), "--follow", str(follow), "--every", "50",
+               "--sensor", "coolant=90"]
         for a in WATCH:
             cmd += ["--watch", a]
         got = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
