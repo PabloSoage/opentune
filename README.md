@@ -123,3 +123,7 @@ A new one needs a class with the methods of `vehicles/astra_a17dtj.py`: setpoint
 
 Writing a modified calibration to an engine can destroy it, and may make the car illegal to drive or void its insurance and
 warranty. The rules depend on the country. The software comes with no warranty of any kind.
+
+## License
+
+[GPL-3.0](LICENSE).
